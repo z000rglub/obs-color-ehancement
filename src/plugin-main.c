@@ -1,6 +1,6 @@
 /*
  * Valorant Outline Smooth - filtre vidéo OBS (GPU, shader HLSL embarqué)
- *
+ *Test Modif
  * Principe : pour chaque pixel, on mesure dans un voisinage gaussien combien
  * de pixels ressemblent à la couleur de contour ennemi. Cette "couverture"
  * est seuillée (smoothstep) pour obtenir un bord net et continu, et on
