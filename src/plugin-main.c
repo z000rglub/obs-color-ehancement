@@ -447,7 +447,6 @@ static void of_render(void *data, gs_effect_t *unused)
 		return;
 	}
 
-	/* 1. Capture de la source filtrée dans une texture propre */
 	gs_texrender_reset(f->tr_source);
 	if (!gs_texrender_begin(f->tr_source, w, h)) {
 		obs_source_skip_video_filter(f->source);
@@ -474,7 +473,6 @@ static void of_render(void *data, gs_effect_t *unused)
 		return;
 	}
 
-	/* 2. Passes morphologiques */
 	if (!run_effect_pass(f, f->tr_detect, tex_src, w, h, "Detect")) {
 		obs_source_skip_video_filter(f->source);
 		return;
@@ -505,7 +503,6 @@ static void of_render(void *data, gs_effect_t *unused)
 		return;
 	}
 
-	/* 3. Rendu final avec le pipeline standard de filtre OBS */
 	if (!obs_source_process_filter_begin(f->source, GS_RGBA, OBS_NO_DIRECT_RENDERING))
 		return;
 
