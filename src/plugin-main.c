@@ -193,7 +193,6 @@ struct outline_filter {
 	obs_source_t *source;
 	gs_effect_t *effect;
 
-	gs_texrender_t *tr_source;
 	gs_texrender_t *tr_detect;
 	gs_texrender_t *tr_dilate;
 	gs_texrender_t *tr_close;
@@ -262,6 +261,11 @@ static void of_update(void *data, obs_data_t *s)
 	f->softness = clampf((float)obs_data_get_double(s, "softness"), 0.0f, 0.5f);
 	f->strength = clampf((float)obs_data_get_double(s, "strength"), 0.0f, 1.0f);
 	f->debug = obs_data_get_bool(s, "debug");
+
+	blog(LOG_DEBUG,
+	     "[outline-v10] update: tol=%.3f gap=%.2f thick=%.2f recon=%.2f smooth=%.2f str=%.2f debug=%d",
+	     f->tolerance, f->gap_radius, f->thickness, f->reconstruction,
+	     f->smooth_amount, f->strength, f->debug ? 1 : 0);
 }
 
 static void *of_create(obs_data_t *settings, obs_source_t *source)
@@ -299,7 +303,6 @@ static void *of_create(obs_data_t *settings, obs_source_t *source)
 
 	bfree(error);
 
-	f->tr_source = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	f->tr_detect = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	f->tr_dilate = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	f->tr_close  = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
@@ -320,8 +323,6 @@ static void of_destroy(void *data)
 
 	if (f->effect)
 		gs_effect_destroy(f->effect);
-	if (f->tr_source)
-		gs_texrender_destroy(f->tr_source);
 	if (f->tr_detect)
 		gs_texrender_destroy(f->tr_detect);
 	if (f->tr_dilate)
@@ -383,7 +384,7 @@ static bool parameters_valid(struct outline_filter *f)
 	       f->p_softness && f->p_strength && f->p_debug;
 }
 
-static bool run_effect_pass(
+static bool run_mask_pass(
 	struct outline_filter *f,
 	gs_texrender_t *dst,
 	gs_texture_t *src,
@@ -428,14 +429,13 @@ static void of_render(void *data, gs_effect_t *unused)
 		return;
 
 	if (!f->effect || !parameters_valid(f) ||
-	    !f->tr_source || !f->tr_detect || !f->tr_dilate || !f->tr_close) {
+	    !f->tr_detect || !f->tr_dilate || !f->tr_close) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
 
 	obs_source_t *target = obs_filter_get_target(f->source);
-	obs_source_t *parent = obs_filter_get_parent(f->source);
-	if (!target || !parent) {
+	if (!target) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
@@ -447,8 +447,9 @@ static void of_render(void *data, gs_effect_t *unused)
 		return;
 	}
 
-	gs_texrender_reset(f->tr_source);
-	if (!gs_texrender_begin(f->tr_source, w, h)) {
+	/* 1. Détection de la couleur cible sur la texture de la source */
+	gs_texrender_reset(f->tr_detect);
+	if (!gs_texrender_begin(f->tr_detect, w, h)) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
@@ -458,32 +459,26 @@ static void of_render(void *data, gs_effect_t *unused)
 	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
 	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
 
-	gs_blend_state_push();
-	gs_blend_function_separate(
-		GS_BLEND_SRCCOLOR, GS_BLEND_INVSRCCOLOR,
-		GS_BLEND_ONE, GS_BLEND_INVSRCCOLOR
-	);
-	obs_source_video_render(target);
-	gs_blend_state_pop();
-	gs_texrender_end(f->tr_source);
+	struct vec2 texel;
+	vec2_set(&texel, 1.0f / (float)w, 1.0f / (float)h);
 
-	gs_texture_t *tex_src = gs_texrender_get_texture(f->tr_source);
-	if (!tex_src) {
-		obs_source_skip_video_filter(f->source);
-		return;
-	}
+	gs_effect_set_vec2(f->p_texel, &texel);
+	gs_effect_set_vec4(f->p_target, &f->target_color);
+	gs_effect_set_float(f->p_tolerance, f->tolerance);
 
-	if (!run_effect_pass(f, f->tr_detect, tex_src, w, h, "Detect")) {
-		obs_source_skip_video_filter(f->source);
-		return;
+	if (obs_source_process_filter_begin(f->source, GS_RGBA, OBS_NO_DIRECT_RENDERING)) {
+		obs_source_process_filter_tech_end(f->source, f->effect, w, h, "Detect");
 	}
+	gs_texrender_end(f->tr_detect);
+
 	gs_texture_t *tex_detect = gs_texrender_get_texture(f->tr_detect);
 	if (!tex_detect) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
 
-	if (!run_effect_pass(f, f->tr_dilate, tex_detect, w, h, "Dilate")) {
+	/* 2. Dilatation puis érosion (fermeture morphologique) */
+	if (!run_mask_pass(f, f->tr_dilate, tex_detect, w, h, "Dilate")) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
@@ -493,7 +488,7 @@ static void of_render(void *data, gs_effect_t *unused)
 		return;
 	}
 
-	if (!run_effect_pass(f, f->tr_close, tex_dilate, w, h, "Erode")) {
+	if (!run_mask_pass(f, f->tr_close, tex_dilate, w, h, "Erode")) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
@@ -503,12 +498,7 @@ static void of_render(void *data, gs_effect_t *unused)
 		return;
 	}
 
-	if (!obs_source_process_filter_begin(f->source, GS_RGBA, OBS_NO_DIRECT_RENDERING))
-		return;
-
-	struct vec2 texel;
-	vec2_set(&texel, 1.0f / (float)w, 1.0f / (float)h);
-
+	/* 3. Rendu final */
 	gs_effect_set_texture(f->p_image, tex_detect);
 	gs_effect_set_texture(f->p_mask, tex_close);
 	gs_effect_set_vec2(f->p_texel, &texel);
@@ -522,7 +512,13 @@ static void of_render(void *data, gs_effect_t *unused)
 	gs_effect_set_float(f->p_strength, f->strength);
 	gs_effect_set_float(f->p_debug, f->debug ? 1.0f : 0.0f);
 
-	obs_source_process_filter_tech_end(f->source, f->effect, w, h, "Final");
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+
+	while (gs_effect_loop(f->effect, "Final"))
+		gs_draw_sprite(tex_detect, 0, w, h);
+
+	gs_blend_state_pop();
 }
 
 static uint32_t of_width(void *data)
