@@ -460,8 +460,8 @@ static void of_render(void *data, gs_effect_t *unused)
 
 	gs_blend_state_push();
 	gs_blend_function_separate(
-		GS_BLEND_SRC_ALPHA, GS_BLEND_INV_SRC_ALPHA,
-		GS_BLEND_ONE, GS_BLEND_INV_SRC_ALPHA
+		GS_BLEND_SRCCOLOR, GS_BLEND_INVSRCCOLOR,
+		GS_BLEND_ONE, GS_BLEND_INVSRCCOLOR
 	);
 	obs_source_video_render(target);
 	gs_blend_state_pop();
