@@ -1,4 +1,3 @@
-
 #include <obs-module.h>
 #include <graphics/vec2.h>
 #include <graphics/vec4.h>
@@ -77,8 +76,7 @@ static const char *EFFECT_SRC =
 	"        float2 dir = float2(cos(angle), sin(angle));\n"
 	"        float2 offset = dir * texel * gap_radius;\n"
 	"\n"
-	"        m = max(m, image.Sample(textureSampler,\n"
-	"            v.uv + offset).a);\n"
+	"        m = max(m, image.Sample(textureSampler, v.uv + offset).a);\n"
 	"    }\n"
 	"\n"
 	"    return float4(m, m, m, m);\n"
@@ -93,8 +91,7 @@ static const char *EFFECT_SRC =
 	"        float2 dir = float2(cos(angle), sin(angle));\n"
 	"        float2 offset = dir * texel * gap_radius;\n"
 	"\n"
-	"        m = min(m, image.Sample(textureSampler,\n"
-	"            v.uv + offset).a);\n"
+	"        m = min(m, image.Sample(textureSampler, v.uv + offset).a);\n"
 	"    }\n"
 	"\n"
 	"    return float4(m, m, m, m);\n"
@@ -116,9 +113,7 @@ static const char *EFFECT_SRC =
 	"    for (int i = 0; i < 8; i++) {\n"
 	"        float angle = (float)i * 0.78539816;\n"
 	"        float2 dir = float2(cos(angle), sin(angle));\n"
-	"        average += shape_at(\n"
-	"            uv + dir * texel * smooth_radius\n"
-	"        );\n"
+	"        average += shape_at(uv + dir * texel * smooth_radius);\n"
 	"    }\n"
 	"\n"
 	"    average /= 9.0;\n"
@@ -137,8 +132,7 @@ static const char *EFFECT_SRC =
 	"        float2 dir = float2(cos(angle), sin(angle));\n"
 	"        float2 offset = dir * texel * thickness;\n"
 	"\n"
-	"        expanded = max(expanded,\n"
-	"            shape_at(v.uv + offset));\n"
+	"        expanded = max(expanded, shape_at(v.uv + offset));\n"
 	"    }\n"
 	"\n"
 	"    float ring = saturate(expanded - center);\n"
@@ -199,6 +193,7 @@ struct outline_filter {
 	obs_source_t *source;
 	gs_effect_t *effect;
 
+	gs_texrender_t *tr_source;
 	gs_texrender_t *tr_detect;
 	gs_texrender_t *tr_dilate;
 	gs_texrender_t *tr_close;
@@ -249,62 +244,23 @@ static float clampf(float x, float lo, float hi)
 static void of_update(void *data, obs_data_t *s)
 {
 	struct outline_filter *f = data;
+	if (!f || !s)
+		return;
 
-	vec4_from_rgba(
-		&f->target_color,
-		(uint32_t)obs_data_get_int(s, "color") | 0xFF000000u
-	);
+	vec4_from_rgba(&f->target_color,
+		       (uint32_t)obs_data_get_int(s, "color") | 0xFF000000u);
+	vec4_from_rgba(&f->out_color,
+		       (uint32_t)obs_data_get_int(s, "out_color") | 0xFF000000u);
 
-	vec4_from_rgba(
-		&f->out_color,
-		(uint32_t)obs_data_get_int(s, "out_color") | 0xFF000000u
-	);
-
-	f->tolerance = clampf(
-		(float)obs_data_get_double(s, "tolerance"),
-		0.001f, 1.0f
-	);
-
-	f->gap_radius = clampf(
-		(float)obs_data_get_double(s, "gap_radius"),
-		0.0f, 32.0f
-	);
-
-	f->thickness = clampf(
-		(float)obs_data_get_double(s, "thickness"),
-		0.5f, 12.0f
-	);
-
-	f->reconstruction = clampf(
-		(float)obs_data_get_double(s, "reconstruction"),
-		0.0f, 1.0f
-	);
-
-	f->smooth_amount = clampf(
-		(float)obs_data_get_double(s, "smooth_amount"),
-		0.0f, 1.0f
-	);
-
-	f->smooth_radius = clampf(
-		(float)obs_data_get_double(s, "smooth_radius"),
-		0.0f, 5.0f
-	);
-
-	f->threshold = clampf(
-		(float)obs_data_get_double(s, "threshold"),
-		0.0f, 1.0f
-	);
-
-	f->softness = clampf(
-		(float)obs_data_get_double(s, "softness"),
-		0.0f, 0.5f
-	);
-
-	f->strength = clampf(
-		(float)obs_data_get_double(s, "strength"),
-		0.0f, 1.0f
-	);
-
+	f->tolerance = clampf((float)obs_data_get_double(s, "tolerance"), 0.001f, 1.0f);
+	f->gap_radius = clampf((float)obs_data_get_double(s, "gap_radius"), 0.0f, 32.0f);
+	f->thickness = clampf((float)obs_data_get_double(s, "thickness"), 0.5f, 12.0f);
+	f->reconstruction = clampf((float)obs_data_get_double(s, "reconstruction"), 0.0f, 1.0f);
+	f->smooth_amount = clampf((float)obs_data_get_double(s, "smooth_amount"), 0.0f, 1.0f);
+	f->smooth_radius = clampf((float)obs_data_get_double(s, "smooth_radius"), 0.0f, 5.0f);
+	f->threshold = clampf((float)obs_data_get_double(s, "threshold"), 0.0f, 1.0f);
+	f->softness = clampf((float)obs_data_get_double(s, "softness"), 0.0f, 0.5f);
+	f->strength = clampf((float)obs_data_get_double(s, "strength"), 0.0f, 1.0f);
 	f->debug = obs_data_get_bool(s, "debug");
 }
 
@@ -316,12 +272,7 @@ static void *of_create(obs_data_t *settings, obs_source_t *source)
 	obs_enter_graphics();
 
 	char *error = NULL;
-
-	f->effect = gs_effect_create(
-		EFFECT_SRC,
-		"valorant_outline_smooth_v10",
-		&error
-	);
+	f->effect = gs_effect_create(EFFECT_SRC, "valorant_outline_smooth_v10", &error);
 
 	if (!f->effect) {
 		blog(LOG_ERROR, "[outline-v10] Shader error: %s",
@@ -348,21 +299,20 @@ static void *of_create(obs_data_t *settings, obs_source_t *source)
 
 	bfree(error);
 
+	f->tr_source = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	f->tr_detect = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	f->tr_dilate = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
-	f->tr_close = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	f->tr_close  = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 
 	obs_leave_graphics();
 
 	of_update(f, settings);
-
 	return f;
 }
 
 static void of_destroy(void *data)
 {
 	struct outline_filter *f = data;
-
 	if (!f)
 		return;
 
@@ -370,13 +320,12 @@ static void of_destroy(void *data)
 
 	if (f->effect)
 		gs_effect_destroy(f->effect);
-
+	if (f->tr_source)
+		gs_texrender_destroy(f->tr_source);
 	if (f->tr_detect)
 		gs_texrender_destroy(f->tr_detect);
-
 	if (f->tr_dilate)
 		gs_texrender_destroy(f->tr_dilate);
-
 	if (f->tr_close)
 		gs_texrender_destroy(f->tr_close);
 
@@ -409,98 +358,32 @@ static obs_properties_t *of_properties(void *data)
 
 	obs_properties_t *p = obs_properties_create();
 
-	obs_properties_add_color(
-		p, "color",
-		"Couleur cible du personnage"
-	);
-
-	obs_properties_add_float_slider(
-		p, "tolerance",
-		"01 - Detection tolerance",
-		0.001, 1.0, 0.001
-	);
-
-	obs_properties_add_float_slider(
-		p, "gap_radius",
-		"02 - Silhouette reconstruction radius (px)",
-		0.0, 32.0, 0.25
-	);
-
-	obs_properties_add_float_slider(
-		p, "reconstruction",
-		"03 - Reconstruction strength",
-		0.0, 1.0, 0.001
-	);
-
-	obs_properties_add_float_slider(
-		p, "thickness",
-		"04 - Uniform outline thickness (px)",
-		0.5, 12.0, 0.1
-	);
-
-	obs_properties_add_float_slider(
-		p, "smooth_amount",
-		"05 - Spatial smooth",
-		0.0, 1.0, 0.001
-	);
-
-	obs_properties_add_float_slider(
-		p, "smooth_radius",
-		"06 - Smooth radius (px)",
-		0.0, 5.0, 0.1
-	);
-
-	obs_properties_add_float_slider(
-		p, "threshold",
-		"07 - Outline threshold",
-		0.0, 1.0, 0.001
-	);
-
-	obs_properties_add_float_slider(
-		p, "softness",
-		"08 - Edge softness",
-		0.0, 0.5, 0.001
-	);
-
-	obs_properties_add_float_slider(
-		p, "strength",
-		"09 - Outline strength",
-		0.0, 1.0, 0.001
-	);
-
-	obs_properties_add_color(
-		p, "out_color",
-		"Final outline color"
-	);
-
-	obs_properties_add_bool(
-		p, "debug",
-		"Show reconstructed silhouette mask"
-	);
+	obs_properties_add_color(p, "color", "Couleur cible du personnage");
+	obs_properties_add_float_slider(p, "tolerance", "01 - Detection tolerance", 0.001, 1.0, 0.001);
+	obs_properties_add_float_slider(p, "gap_radius", "02 - Silhouette reconstruction radius (px)", 0.0, 32.0, 0.25);
+	obs_properties_add_float_slider(p, "reconstruction", "03 - Reconstruction strength", 0.0, 1.0, 0.001);
+	obs_properties_add_float_slider(p, "thickness", "04 - Uniform outline thickness (px)", 0.5, 12.0, 0.1);
+	obs_properties_add_float_slider(p, "smooth_amount", "05 - Spatial smooth", 0.0, 1.0, 0.001);
+	obs_properties_add_float_slider(p, "smooth_radius", "06 - Smooth radius (px)", 0.0, 5.0, 0.1);
+	obs_properties_add_float_slider(p, "threshold", "07 - Outline threshold", 0.0, 1.0, 0.001);
+	obs_properties_add_float_slider(p, "softness", "08 - Edge softness", 0.0, 0.5, 0.001);
+	obs_properties_add_float_slider(p, "strength", "09 - Outline strength", 0.0, 1.0, 0.001);
+	obs_properties_add_color(p, "out_color", "Final outline color");
+	obs_properties_add_bool(p, "debug", "Show reconstructed silhouette mask");
 
 	return p;
 }
 
 static bool parameters_valid(struct outline_filter *f)
 {
-	return f->p_image &&
-	       f->p_mask &&
-	       f->p_texel &&
-	       f->p_target &&
-	       f->p_out &&
-	       f->p_tolerance &&
-	       f->p_gap_radius &&
-	       f->p_thickness &&
-	       f->p_reconstruction &&
-	       f->p_smooth_amount &&
-	       f->p_smooth_radius &&
-	       f->p_threshold &&
-	       f->p_softness &&
-	       f->p_strength &&
-	       f->p_debug;
+	return f->p_image && f->p_mask && f->p_texel &&
+	       f->p_target && f->p_out && f->p_tolerance &&
+	       f->p_gap_radius && f->p_thickness && f->p_reconstruction &&
+	       f->p_smooth_amount && f->p_smooth_radius && f->p_threshold &&
+	       f->p_softness && f->p_strength && f->p_debug;
 }
 
-static bool draw_mask_pass(
+static bool run_effect_pass(
 	struct outline_filter *f,
 	gs_texrender_t *dst,
 	gs_texture_t *src,
@@ -509,13 +392,11 @@ static bool draw_mask_pass(
 	const char *technique)
 {
 	gs_texrender_reset(dst);
-
 	if (!gs_texrender_begin(dst, w, h))
 		return false;
 
 	struct vec4 clear;
 	vec4_zero(&clear);
-
 	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
 	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
 
@@ -524,6 +405,8 @@ static bool draw_mask_pass(
 
 	gs_effect_set_texture(f->p_image, src);
 	gs_effect_set_vec2(f->p_texel, &texel);
+	gs_effect_set_vec4(f->p_target, &f->target_color);
+	gs_effect_set_float(f->p_tolerance, f->tolerance);
 	gs_effect_set_float(f->p_gap_radius, f->gap_radius);
 
 	gs_blend_state_push();
@@ -534,136 +417,105 @@ static bool draw_mask_pass(
 
 	gs_blend_state_pop();
 	gs_texrender_end(dst);
-
 	return true;
 }
 
 static void of_render(void *data, gs_effect_t *unused)
 {
 	(void)unused;
-
 	struct outline_filter *f = data;
-
 	if (!f)
 		return;
 
 	if (!f->effect || !parameters_valid(f) ||
-	    !f->tr_detect || !f->tr_dilate || !f->tr_close) {
+	    !f->tr_source || !f->tr_detect || !f->tr_dilate || !f->tr_close) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
 
 	obs_source_t *target = obs_filter_get_target(f->source);
-
-	if (!target) {
+	obs_source_t *parent = obs_filter_get_parent(f->source);
+	if (!target || !parent) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
 
 	uint32_t w = obs_source_get_base_width(target);
 	uint32_t h = obs_source_get_base_height(target);
-
 	if (!w || !h) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
 
-	if (!obs_source_process_filter_begin(
-		f->source,
-		GS_RGBA,
-		OBS_NO_DIRECT_RENDERING
-	)) {
-		return;
-	}
-
-	struct vec2 texel;
-	vec2_set(&texel, 1.0f / (float)w, 1.0f / (float)h);
-
-	gs_effect_set_vec2(f->p_texel, &texel);
-	gs_effect_set_vec4(f->p_target, &f->target_color);
-	gs_effect_set_float(f->p_tolerance, f->tolerance);
-
-	gs_texrender_reset(f->tr_detect);
-
-	if (!gs_texrender_begin(f->tr_detect, w, h)) {
+	/* 1. Capture de la source filtrée dans une texture propre */
+	gs_texrender_reset(f->tr_source);
+	if (!gs_texrender_begin(f->tr_source, w, h)) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
 
 	struct vec4 clear;
 	vec4_zero(&clear);
-
 	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
 	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
 
 	gs_blend_state_push();
-	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-
-	obs_source_process_filter_tech_end(
-		f->source,
-		f->effect,
-		w,
-		h,
-		"Detect"
+	gs_blend_function_separate(
+		GS_BLEND_SRC_ALPHA, GS_BLEND_INV_SRC_ALPHA,
+		GS_BLEND_ONE, GS_BLEND_INV_SRC_ALPHA
 	);
-
+	obs_source_video_render(target);
 	gs_blend_state_pop();
-	gs_texrender_end(f->tr_detect);
+	gs_texrender_end(f->tr_source);
 
-	gs_texture_t *tex_detect =
-		gs_texrender_get_texture(f->tr_detect);
+	gs_texture_t *tex_src = gs_texrender_get_texture(f->tr_source);
+	if (!tex_src) {
+		obs_source_skip_video_filter(f->source);
+		return;
+	}
 
+	/* 2. Passes morphologiques */
+	if (!run_effect_pass(f, f->tr_detect, tex_src, w, h, "Detect")) {
+		obs_source_skip_video_filter(f->source);
+		return;
+	}
+	gs_texture_t *tex_detect = gs_texrender_get_texture(f->tr_detect);
 	if (!tex_detect) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
 
-	if (!draw_mask_pass(
-		f,
-		f->tr_dilate,
-		tex_detect,
-		w,
-		h,
-		"Dilate"
-	)) {
+	if (!run_effect_pass(f, f->tr_dilate, tex_detect, w, h, "Dilate")) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
-
-	gs_texture_t *tex_dilate =
-		gs_texrender_get_texture(f->tr_dilate);
-
+	gs_texture_t *tex_dilate = gs_texrender_get_texture(f->tr_dilate);
 	if (!tex_dilate) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
 
-	if (!draw_mask_pass(
-		f,
-		f->tr_close,
-		tex_dilate,
-		w,
-		h,
-		"Erode"
-	)) {
+	if (!run_effect_pass(f, f->tr_close, tex_dilate, w, h, "Erode")) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
-
-	gs_texture_t *tex_close =
-		gs_texrender_get_texture(f->tr_close);
-
+	gs_texture_t *tex_close = gs_texrender_get_texture(f->tr_close);
 	if (!tex_close) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
 
+	/* 3. Rendu final avec le pipeline standard de filtre OBS */
+	if (!obs_source_process_filter_begin(f->source, GS_RGBA, OBS_NO_DIRECT_RENDERING))
+		return;
+
+	struct vec2 texel;
+	vec2_set(&texel, 1.0f / (float)w, 1.0f / (float)h);
+
 	gs_effect_set_texture(f->p_image, tex_detect);
 	gs_effect_set_texture(f->p_mask, tex_close);
-
 	gs_effect_set_vec2(f->p_texel, &texel);
 	gs_effect_set_vec4(f->p_out, &f->out_color);
-
 	gs_effect_set_float(f->p_thickness, f->thickness);
 	gs_effect_set_float(f->p_reconstruction, f->reconstruction);
 	gs_effect_set_float(f->p_smooth_amount, f->smooth_amount);
@@ -673,13 +525,21 @@ static void of_render(void *data, gs_effect_t *unused)
 	gs_effect_set_float(f->p_strength, f->strength);
 	gs_effect_set_float(f->p_debug, f->debug ? 1.0f : 0.0f);
 
-	gs_blend_state_push();
-	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
+	obs_source_process_filter_tech_end(f->source, f->effect, w, h, "Final");
+}
 
-	while (gs_effect_loop(f->effect, "Final"))
-		gs_draw_sprite(tex_detect, 0, w, h);
+static uint32_t of_width(void *data)
+{
+	struct outline_filter *f = data;
+	obs_source_t *target = f ? obs_filter_get_target(f->source) : NULL;
+	return target ? obs_source_get_base_width(target) : 0;
+}
 
-	gs_blend_state_pop();
+static uint32_t of_height(void *data)
+{
+	struct outline_filter *f = data;
+	obs_source_t *target = f ? obs_filter_get_target(f->source) : NULL;
+	return target ? obs_source_get_base_height(target) : 0;
 }
 
 static struct obs_source_info outline_filter_info = {
@@ -693,6 +553,8 @@ static struct obs_source_info outline_filter_info = {
 	.get_defaults = of_defaults,
 	.get_properties = of_properties,
 	.video_render = of_render,
+	.get_width = of_width,
+	.get_height = of_height,
 };
 
 bool obs_module_load(void)
