@@ -1,15 +1,16 @@
 /*
- * Valorant Outline Smooth v3 - filtre vidéo OBS (GPU, 4 passes, optimisé)
+ * Valorant Outline Smooth v4 - filtre video OBS (GPU, 4 passes, optimise)
  *
- * Detect (pleine res) : repère la couleur de contour -> masque brut.
- * Thin   (demi res)   : "reconnaissance" : un contour de personnage est FIN
- *                       (peu de remplissage autour). Les grosses zones pleines
- *                       (smokes, bulles, utilitaires) ont une forte densité
- *                       locale et sont rejetées. Réglage : Confiance.
- * Bridge (demi res)   : relie les interruptions, uniquement entre morceaux
- *                       de contour jugés fiables.
- * Final  (pleine res) : lisse le masque, seuil doux (anti-aliasing) et
- *                       redessine un contour uniforme d'épaisseur réglable.
+ * Detect (pleine res) : repere la couleur de contour -> masque brut.
+ * Thin   (demi res)   : rejette les zones PLEINES (smokes, bulles, utilitaires)
+ *                       car un contour de personnage est FIN. Reglage : Confiance.
+ * Bridge (demi res)   : relie les interruptions le long d'une ligne, sans
+ *                       remplir les espaces entre deux lignes paralleles.
+ * Final  (pleine res) : contour uniforme, bords doux, dessine sur l'image
+ *                       d'origine (le reste de l'image n'est pas modifie).
+ *
+ * v4 : correction du melange de couleurs (l'image d'origine n'est plus
+ *      assombrie) + seuils recalibres + repli sur l'image brute en cas d'erreur.
  */
 #include <obs-module.h>
 #include <graphics/vec4.h>
@@ -43,95 +44,147 @@ static const char *EFFECT_SRC =
 	"uniform float debug;\n"
 	"\n"
 	"sampler_state textureSampler {\n"
-	"	Filter = Linear; AddressU = Clamp; AddressV = Clamp;\n"
+	"\tFilter = Linear;\n"
+	"\tAddressU = Clamp;\n"
+	"\tAddressV = Clamp;\n"
 	"};\n"
 	"\n"
-	"struct VertData { float4 pos : POSITION; float2 uv : TEXCOORD0; };\n"
+	"struct VertData {\n"
+	"\tfloat4 pos : POSITION;\n"
+	"\tfloat2 uv : TEXCOORD0;\n"
+	"};\n"
 	"\n"
 	"VertData VSDefault(VertData v_in)\n"
 	"{\n"
-	"	VertData o;\n"
-	"	o.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);\n"
-	"	o.uv = v_in.uv;\n"
-	"	return o;\n"
+	"\tVertData o;\n"
+	"\to.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);\n"
+	"\to.uv = v_in.uv;\n"
+	"\treturn o;\n"
 	"}\n"
 	"\n"
 	"float match_color(float3 c)\n"
 	"{\n"
-	"	float d = distance(c, target_color.rgb);\n"
-	"	return 1.0 - smoothstep(tolerance * 0.6, tolerance, d);\n"
+	"\tfloat d = distance(c, target_color.rgb);\n"
+	"\treturn 1.0 - smoothstep(tolerance * 0.6, tolerance, d);\n"
 	"}\n"
 	"\n"
-	"/* 1) masque brut, orig dans rgb */\n"
+	"/* 1) Detection : image d'origine dans rgb, masque brut dans alpha */\n"
 	"float4 PSDetect(VertData v_in) : TARGET\n"
 	"{\n"
-	"	float4 o = image.Sample(textureSampler, v_in.uv);\n"
-	"	return float4(o.rgb, match_color(o.rgb));\n"
+	"\tfloat4 o = image.Sample(textureSampler, v_in.uv);\n"
+	"\treturn float4(o.rgb, match_color(o.rgb));\n"
 	"}\n"
 	"\n"
-	"/* 2) rejet des zones pleines (densité locale élevée) */\n"
+	"/* 2) Rejet des zones pleines (smokes, bulles) : densite locale elevee */\n"
 	"float4 PSThin(VertData v_in) : TARGET\n"
 	"{\n"
-	"	float m = image.Sample(textureSampler, v_in.uv).a;\n"
-	"	float dens = m;\n"
-	"	for (int k = 0; k < 8; k++) {\n"
-	"		float ang = (float)k * 0.78539816;\n"
-	"		float2 d = float2(cos(ang), sin(ang)) * texel;\n"
-	"		dens += image.Sample(textureSampler, v_in.uv + d * 2.0).a;\n"
-	"		dens += image.Sample(textureSampler, v_in.uv + d * 4.0).a;\n"
-	"	}\n"
-	"	dens = dens / 17.0;\n"
-	"	float rej = smoothstep(fill_lo, fill_lo + 0.2, dens);\n"
-	"	float t = m * (1.0 - rej);\n"
-	"	return float4(t, t, t, t);\n"
+	"\tfloat m = image.Sample(textureSampler, v_in.uv).a;\n"
+	"\tfloat dens = m;\n"
+	"\tfor (int k = 0; k < 8; k++) {\n"
+	"\t\tfloat ang = (float)k * 0.78539816;\n"
+	"\t\tfloat2 d = float2(cos(ang), sin(ang)) * texel;\n"
+	"\t\tdens += image.Sample(textureSampler, v_in.uv + d * 2.0).a;\n"
+	"\t\tdens += image.Sample(textureSampler, v_in.uv + d * 4.0).a;\n"
+	"\t\tdens += image.Sample(textureSampler, v_in.uv + d * 6.0).a;\n"
+	"\t}\n"
+	"\tdens = dens / 25.0;\n"
+	"\tfloat rej = smoothstep(fill_lo, fill_lo + 0.2, dens);\n"
+	"\tfloat t = saturate(m * 2.0) * (1.0 - rej);\n"
+	"\treturn float4(t, t, t, t);\n"
 	"}\n"
 	"\n"
-	"/* 3) liaison des trous entre morceaux fiables */\n"
+	"/* 3) Liaison des interruptions le long d'une ligne */\n"
 	"float4 PSBridge(VertData v_in) : TARGET\n"
 	"{\n"
-	"	float t0 = image.Sample(textureSampler, v_in.uv).a;\n"
-	"	float br = 0.0;\n"
-	"	for (int k = 0; k < 6; k++) {\n"
-	"		float ang = (float)k * 0.52359878;\n"
-	"		float2 dir = float2(cos(ang), sin(ang)) * texel * gap_step;\n"
-	"		float a = 0.0;\n"
-	"		float b = 0.0;\n"
-	"		for (int i = 1; i <= 6; i++) {\n"
-	"			float fi = (float)i;\n"
-	"			a = max(a, image.Sample(textureSampler, v_in.uv + dir * fi).a);\n"
-	"			b = max(b, image.Sample(textureSampler, v_in.uv - dir * fi).a);\n"
-	"		}\n"
-	"		br = max(br, min(a, b));\n"
-	"	}\n"
-	"	float m = max(t0, br * bridge);\n"
-	"	return float4(m, m, m, m);\n"
+	"\tfloat t0 = image.Sample(textureSampler, v_in.uv).a;\n"
+	"\tfloat best = 0.0;\n"
+	"\tfloat bang = 0.0;\n"
+	"\tfloat cnt = 0.0;\n"
+	"\tfor (int k = 0; k < 6; k++) {\n"
+	"\t\tfloat ang = (float)k * 0.52359878;\n"
+	"\t\tfloat2 dir = float2(cos(ang), sin(ang)) * texel * gap_step;\n"
+	"\t\tfloat a = 0.0;\n"
+	"\t\tfloat b = 0.0;\n"
+	"\t\tfor (int i = 1; i <= 6; i++) {\n"
+	"\t\t\tfloat fi = (float)i;\n"
+	"\t\t\ta = max(a, image.Sample(textureSampler, v_in.uv + dir * fi).a);\n"
+	"\t\t\tb = max(b, image.Sample(textureSampler, v_in.uv - dir * fi).a);\n"
+	"\t\t}\n"
+	"\t\tfloat bk = min(a, b);\n"
+	"\t\tcnt += bk;\n"
+	"\t\tif (bk > best) {\n"
+	"\t\t\tbest = bk;\n"
+	"\t\t\tbang = ang;\n"
+	"\t\t}\n"
+	"\t}\n"
+	"\tfloat br = best * (1.0 - smoothstep(1.2, 2.2, cnt));\n"
+	"\tfloat2 pd = float2(-sin(bang), cos(bang)) * texel;\n"
+	"\tfloat perp = 0.0;\n"
+	"\tperp = max(perp, image.Sample(textureSampler, v_in.uv + pd * 1.5).a);\n"
+	"\tperp = max(perp, image.Sample(textureSampler, v_in.uv - pd * 1.5).a);\n"
+	"\tperp = max(perp, image.Sample(textureSampler, v_in.uv + pd * 3.0).a);\n"
+	"\tperp = max(perp, image.Sample(textureSampler, v_in.uv - pd * 3.0).a);\n"
+	"\tbr = br * (1.0 - smoothstep(0.2, 0.6, perp));\n"
+	"\tfloat m = max(t0, br * bridge);\n"
+	"\treturn float4(m, m, m, m);\n"
 	"}\n"
 	"\n"
-	"/* 4) lissage + contour uniforme */\n"
+	"/* 4) Contour uniforme, bords doux, dessine sur l'image d'origine */\n"
 	"float4 PSFinal(VertData v_in) : TARGET\n"
 	"{\n"
-	"	float4 c = image.Sample(textureSampler, v_in.uv);\n"
-	"	float asum = 0.0;\n"
-	"	float wsum = 0.0;\n"
-	"	for (int y = -1; y <= 1; y++) {\n"
-	"		for (int x = -1; x <= 1; x++) {\n"
-	"			float w = ((x == 0) ? 2.0 : 1.0) * ((y == 0) ? 2.0 : 1.0);\n"
-	"			float2 o = float2((float)x, (float)y) * texel * smooth_r;\n"
-	"			asum += w * mask_tex.Sample(textureSampler, v_in.uv + o).a;\n"
-	"			wsum += w;\n"
-	"		}\n"
-	"	}\n"
-	"	float cov = asum / wsum;\n"
-	"	float a = smoothstep(thr - soft, thr + soft, cov);\n"
-	"	if (debug > 0.5)\n"
-	"		return float4(a, a, a, 1.0);\n"
-	"	return float4(lerp(c.rgb, out_color.rgb, a * strength), 1.0);\n"
+	"\tfloat4 c = image.Sample(textureSampler, v_in.uv);\n"
+	"\tfloat cov = 0.0;\n"
+	"\tfor (int y = -1; y <= 1; y++) {\n"
+	"\t\tfor (int x = -1; x <= 1; x++) {\n"
+	"\t\t\tfloat2 o = float2((float)x, (float)y);\n"
+	"\t\t\tfloat g = 1.0 - 0.4 * length(o);\n"
+	"\t\t\tfloat m = mask_tex.Sample(textureSampler, v_in.uv + o * texel * smooth_r).a;\n"
+	"\t\t\tcov = max(cov, g * m);\n"
+	"\t\t}\n"
+	"\t}\n"
+	"\tfloat lo = thr - soft;\n"
+	"\tfloat hi = min(thr + soft, 1.0);\n"
+	"\tfloat a = smoothstep(lo, hi, cov);\n"
+	"\tif (debug > 0.5)\n"
+	"\t\treturn float4(a, a, a, 1.0);\n"
+	"\treturn float4(lerp(c.rgb, out_color.rgb, a * strength), 1.0);\n"
 	"}\n"
 	"\n"
-	"technique Detect { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSDetect(v_in); } }\n"
-	"technique Thin   { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSThin(v_in); } }\n"
-	"technique Bridge { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSBridge(v_in); } }\n"
-	"technique Final  { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFinal(v_in); } }\n";
+	"technique Detect\n"
+	"{\n"
+	"\tpass\n"
+	"\t{\n"
+	"\t\tvertex_shader = VSDefault(v_in);\n"
+	"\t\tpixel_shader = PSDetect(v_in);\n"
+	"\t}\n"
+	"}\n"
+	"\n"
+	"technique Thin\n"
+	"{\n"
+	"\tpass\n"
+	"\t{\n"
+	"\t\tvertex_shader = VSDefault(v_in);\n"
+	"\t\tpixel_shader = PSThin(v_in);\n"
+	"\t}\n"
+	"}\n"
+	"\n"
+	"technique Bridge\n"
+	"{\n"
+	"\tpass\n"
+	"\t{\n"
+	"\t\tvertex_shader = VSDefault(v_in);\n"
+	"\t\tpixel_shader = PSBridge(v_in);\n"
+	"\t}\n"
+	"}\n"
+	"\n"
+	"technique Final\n"
+	"{\n"
+	"\tpass\n"
+	"\t{\n"
+	"\t\tvertex_shader = VSDefault(v_in);\n"
+	"\t\tpixel_shader = PSFinal(v_in);\n"
+	"\t}\n"
+	"}\n";
 
 struct outline_filter {
 	obs_source_t *source;
@@ -169,7 +222,7 @@ static void of_update(void *data, obs_data_t *s)
 	f->bridge = (float)obs_data_get_double(s, "bridge");
 	f->smooth_r = (float)obs_data_get_double(s, "smooth_r");
 	float thickness = (float)obs_data_get_double(s, "thickness");
-	f->thr = lerpf(0.80f, 0.12f, thickness); /* fin = seuil haut */
+	f->thr = lerpf(0.95f, 0.35f, thickness); /* fin = seuil haut */
 	f->soft = (float)obs_data_get_double(s, "soft");
 	f->strength = (float)obs_data_get_double(s, "strength");
 	f->debug = obs_data_get_bool(s, "debug");
@@ -236,9 +289,9 @@ static void of_defaults(obs_data_t *s)
 	obs_data_set_default_int(s, "out_color", 0xFFFF3CC8);
 	obs_data_set_default_double(s, "tolerance", 0.40);
 	obs_data_set_default_double(s, "trust", 0.60);
-	obs_data_set_default_double(s, "gap", 12.0);
+	obs_data_set_default_double(s, "gap", 10.0);
 	obs_data_set_default_double(s, "bridge", 1.0);
-	obs_data_set_default_double(s, "thickness", 0.45);
+	obs_data_set_default_double(s, "thickness", 0.35);
 	obs_data_set_default_double(s, "smooth_r", 1.0);
 	obs_data_set_default_double(s, "soft", 0.12);
 	obs_data_set_default_double(s, "strength", 1.0);
@@ -250,25 +303,26 @@ static obs_properties_t *of_properties(void *data)
 	(void)data;
 	obs_properties_t *p = obs_properties_create();
 	obs_properties_add_color(p, "color", "Couleur du contour dans le jeu");
-	obs_properties_add_float_slider(p, "tolerance", "Tolérance de détection", 0.05, 1.0, 0.01);
+	obs_properties_add_float_slider(p, "tolerance", "Tolerance de detection", 0.05, 1.0, 0.01);
 	obs_properties_add_float_slider(p, "trust", "Confiance (strict = rejette smokes/utilitaires)", 0.0, 1.0, 0.01);
 	obs_properties_add_float_slider(p, "gap", "Distance de liaison (px)", 2.0, 24.0, 1.0);
 	obs_properties_add_float_slider(p, "bridge", "Force de liaison", 0.0, 1.0, 0.01);
-	obs_properties_add_color(p, "out_color", "Couleur du contour affiché");
-	obs_properties_add_float_slider(p, "thickness", "Épaisseur (0 = très fin)", 0.0, 1.0, 0.01);
+	obs_properties_add_color(p, "out_color", "Couleur du contour affiche");
+	obs_properties_add_float_slider(p, "thickness", "Epaisseur (0 = tres fin)", 0.0, 1.0, 0.01);
 	obs_properties_add_float_slider(p, "smooth_r", "Lissage", 0.5, 2.0, 0.05);
 	obs_properties_add_float_slider(p, "soft", "Douceur des bords", 0.02, 0.4, 0.01);
 	obs_properties_add_float_slider(p, "strength", "Force globale", 0.0, 1.0, 0.01);
-	obs_properties_add_bool(p, "debug", "Afficher le masque (réglage)");
+	obs_properties_add_bool(p, "debug", "Afficher le masque (reglage)");
 	return p;
 }
 
-static void draw_pass(struct outline_filter *f, gs_texrender_t *dst, uint32_t dw, uint32_t dh, gs_texture_t *src,
+/* Rend `tech` dans `dst` (dw x dh) en lisant `src`. Retourne false si echec. */
+static bool draw_pass(struct outline_filter *f, gs_texrender_t *dst, uint32_t dw, uint32_t dh, gs_texture_t *src,
 		      const char *tech)
 {
 	gs_texrender_reset(dst);
 	if (!gs_texrender_begin(dst, dw, dh))
-		return;
+		return false;
 	struct vec4 clear;
 	vec4_zero(&clear);
 	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
@@ -280,6 +334,7 @@ static void draw_pass(struct outline_filter *f, gs_texrender_t *dst, uint32_t dw
 		gs_draw_sprite(src, 0, dw, dh);
 	gs_blend_state_pop();
 	gs_texrender_end(dst);
+	return true;
 }
 
 static void of_render(void *data, gs_effect_t *unused)
@@ -307,7 +362,7 @@ static void of_render(void *data, gs_effect_t *unused)
 
 	/* Parametres (tolerance et seuil de rejet dependent de la confiance) */
 	float tol_eff = f->tolerance * lerpf(1.0f, 0.65f, f->trust);
-	float fill_lo = lerpf(0.62f, 0.40f, f->trust);
+	float fill_lo = lerpf(0.50f, 0.30f, f->trust);
 	float gap_step = f->gap / 12.0f; /* demi-res, 6 pas par cote */
 	struct vec2 texel;
 	vec2_set(&texel, 1.0f / (float)hw, 1.0f / (float)hh);
@@ -319,33 +374,49 @@ static void of_render(void *data, gs_effect_t *unused)
 	gs_effect_set_float(f->p_gap_step, gap_step);
 	gs_effect_set_float(f->p_bridge, f->bridge);
 
-	/* Passe 1 : Detect (pleine resolution) */
+	/* Passe 1 : Detect (pleine resolution). Le melange est force a
+	 * "copie brute" pour ne pas assombrir l'image d'origine. */
 	gs_texrender_reset(f->tr_full);
 	if (!gs_texrender_begin(f->tr_full, w, h)) {
-		obs_source_process_filter_tech_end(f->source, f->effect, w, h, "Detect");
+		obs_source_skip_video_filter(f->source);
 		return;
 	}
 	struct vec4 clear;
 	vec4_zero(&clear);
 	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
 	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
 	obs_source_process_filter_tech_end(f->source, f->effect, w, h, "Detect");
+	gs_blend_state_pop();
 	gs_texrender_end(f->tr_full);
 
 	gs_texture_t *tex_full = gs_texrender_get_texture(f->tr_full);
-	if (!tex_full)
+	if (!tex_full) {
+		obs_source_skip_video_filter(f->source);
 		return;
+	}
 
 	/* Passes 2 et 3 : demi-resolution */
-	draw_pass(f, f->tr_thin, hw, hh, tex_full, "Thin");
+	if (!draw_pass(f, f->tr_thin, hw, hh, tex_full, "Thin")) {
+		obs_source_skip_video_filter(f->source);
+		return;
+	}
 	gs_texture_t *tex_thin = gs_texrender_get_texture(f->tr_thin);
-	if (!tex_thin)
+	if (!tex_thin) {
+		obs_source_skip_video_filter(f->source);
 		return;
+	}
 
-	draw_pass(f, f->tr_bridge, hw, hh, tex_thin, "Bridge");
-	gs_texture_t *tex_bridge = gs_texrender_get_texture(f->tr_bridge);
-	if (!tex_bridge)
+	if (!draw_pass(f, f->tr_bridge, hw, hh, tex_thin, "Bridge")) {
+		obs_source_skip_video_filter(f->source);
 		return;
+	}
+	gs_texture_t *tex_bridge = gs_texrender_get_texture(f->tr_bridge);
+	if (!tex_bridge) {
+		obs_source_skip_video_filter(f->source);
+		return;
+	}
 
 	/* Passe 4 : Final (pleine resolution, a l'ecran) */
 	gs_effect_set_texture(f->p_image, tex_full);
@@ -380,5 +451,6 @@ static struct obs_source_info outline_filter_info = {
 bool obs_module_load(void)
 {
 	obs_register_source(&outline_filter_info);
+	blog(LOG_INFO, "[outline-smooth] v4 charge");
 	return true;
 }
