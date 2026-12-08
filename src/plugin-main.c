@@ -1,9 +1,9 @@
 
 #include <obs-module.h>
-#include <graphics/vec4.h>
 #include <graphics/vec2.h>
-#include <math.h>
+#include <graphics/vec4.h>
 #include <stdint.h>
+#include <math.h>
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_AUTHOR("you")
@@ -15,26 +15,19 @@ const char *obs_module_name(void)
 
 const char *obs_module_description(void)
 {
-	return "Lisse et relie le contour des personnages";
+	return "Valorant Outline Smooth";
 }
-
-/* ============================================================
- * SHADER
- * ============================================================ */
 
 static const char *EFFECT_SRC =
 	"uniform float4x4 ViewProj;\n"
 	"uniform texture2d image;\n"
-	"uniform texture2d mask_tex;\n"
 	"uniform float2 texel;\n"
 	"uniform float4 target_color;\n"
 	"uniform float4 out_color;\n"
 	"uniform float tolerance;\n"
-	"uniform float fill_lo;\n"
-	"uniform float gap_step;\n"
+	"uniform float near_radius;\n"
+	"uniform float far_radius;\n"
 	"uniform float bridge;\n"
-	"uniform float smooth_r;\n"
-	"uniform float thr;\n"
 	"uniform float soft;\n"
 	"uniform float strength;\n"
 	"uniform float debug;\n"
@@ -58,157 +51,83 @@ static const char *EFFECT_SRC =
 	"    return o;\n"
 	"}\n"
 
-	"float match_color(float3 c)\n"
+	"float match_color(float2 uv)\n"
 	"{\n"
+	"    float3 c = image.Sample(textureSampler, uv).rgb;\n"
 	"    float d = distance(c, target_color.rgb);\n"
 	"    return 1.0 - smoothstep(tolerance * 0.6, tolerance, d);\n"
 	"}\n"
 
-	"float4 PSDetect(VertData v_in) : TARGET\n"
+	"float4 PSOutline(VertData v_in) : TARGET\n"
 	"{\n"
-	"    float4 o = image.Sample(textureSampler, v_in.uv);\n"
-	"    return float4(o.rgb, match_color(o.rgb));\n"
-	"}\n"
+	"    float2 uv = v_in.uv;\n"
+	"    float4 original = image.Sample(textureSampler, uv);\n"
+	"    float center = match_color(uv);\n"
 
-	"float4 PSThin(VertData v_in) : TARGET\n"
-	"{\n"
-	"    float m = image.Sample(textureSampler, v_in.uv).a;\n"
-	"    float dens = m;\n"
+	"    float near_max = 0.0;\n"
+	"    float near_min = 1.0;\n"
+	"    float far_max = 0.0;\n"
 
-	"    for (int k = 0; k < 8; k++) {\n"
-	"        float ang = (float)k * 0.78539816;\n"
-	"        float2 d = float2(cos(ang), sin(ang)) * texel;\n"
-	"        dens += image.Sample(textureSampler, v_in.uv + d * 2.0).a;\n"
-	"        dens += image.Sample(textureSampler, v_in.uv + d * 4.0).a;\n"
-	"        dens += image.Sample(textureSampler, v_in.uv + d * 6.0).a;\n"
+	"    float2 directions[8] = {\n"
+	"        float2(1.0, 0.0),\n"
+	"        float2(-1.0, 0.0),\n"
+	"        float2(0.0, 1.0),\n"
+	"        float2(0.0, -1.0),\n"
+	"        float2(0.7071, 0.7071),\n"
+	"        float2(-0.7071, 0.7071),\n"
+	"        float2(0.7071, -0.7071),\n"
+	"        float2(-0.7071, -0.7071)\n"
+	"    };\n"
+
+	"    for (int i = 0; i < 8; i++) {\n"
+	"        float2 offset = directions[i] * texel;\n"
+
+	"        float n = match_color(uv + offset * near_radius);\n"
+	"        float f = match_color(uv + offset * far_radius);\n"
+
+	"        near_max = max(near_max, n);\n"
+	"        near_min = min(near_min, n);\n"
+	"        far_max = max(far_max, f);\n"
 	"    }\n"
 
-	"    dens /= 25.0;\n"
-	"    float rej = smoothstep(fill_lo, fill_lo + 0.2, dens);\n"
-	"    float t = saturate(m * 2.0) * (1.0 - rej);\n"
-	"    return float4(t, t, t, t);\n"
-	"}\n"
+	"    float outer_edge = saturate(near_max - center);\n"
+	"    float inner_edge = saturate(center - near_min);\n"
+	"    float extended_edge = saturate(far_max * bridge * (1.0 - center));\n"
 
-	"float4 PSBridge(VertData v_in) : TARGET\n"
-	"{\n"
-	"    float t0 = image.Sample(textureSampler, v_in.uv).a;\n"
-	"    float best = 0.0;\n"
-	"    float bang = 0.0;\n"
-	"    float cnt = 0.0;\n"
+	"    float edge = max(outer_edge, inner_edge);\n"
+	"    edge = max(edge, extended_edge);\n"
 
-	"    for (int k = 0; k < 6; k++) {\n"
-	"        float ang = (float)k * 0.52359878;\n"
-	"        float2 dir = float2(cos(ang), sin(ang)) * texel * gap_step;\n"
-	"        float a = 0.0;\n"
-	"        float b = 0.0;\n"
-
-	"        for (int i = 1; i <= 6; i++) {\n"
-	"            float fi = (float)i;\n"
-	"            a = max(a, image.Sample(textureSampler, v_in.uv + dir * fi).a);\n"
-	"            b = max(b, image.Sample(textureSampler, v_in.uv - dir * fi).a);\n"
-	"        }\n"
-
-	"        float bk = min(a, b);\n"
-	"        cnt += bk;\n"
-
-	"        if (bk > best) {\n"
-	"            best = bk;\n"
-	"            bang = ang;\n"
-	"        }\n"
-	"    }\n"
-
-	"    float br = best * (1.0 - smoothstep(1.2, 2.2, cnt));\n"
-	"    float2 pd = float2(-sin(bang), cos(bang)) * texel;\n"
-	"    float perp = 0.0;\n"
-
-	"    perp = max(perp, image.Sample(textureSampler, v_in.uv + pd * 1.5).a);\n"
-	"    perp = max(perp, image.Sample(textureSampler, v_in.uv - pd * 1.5).a);\n"
-	"    perp = max(perp, image.Sample(textureSampler, v_in.uv + pd * 3.0).a);\n"
-	"    perp = max(perp, image.Sample(textureSampler, v_in.uv - pd * 3.0).a);\n"
-
-	"    br *= (1.0 - smoothstep(0.2, 0.6, perp));\n"
-	"    float m = max(t0, br * bridge);\n"
-	"    return float4(m, m, m, m);\n"
-	"}\n"
-
-	"float4 PSFinal(VertData v_in) : TARGET\n"
-	"{\n"
-	"    float4 c = image.Sample(textureSampler, v_in.uv);\n"
-	"    float cov = 0.0;\n"
-
-	"    for (int y = -1; y <= 1; y++) {\n"
-	"        for (int x = -1; x <= 1; x++) {\n"
-	"            float2 o = float2((float)x, (float)y);\n"
-	"            float g = 1.0 - 0.4 * length(o);\n"
-	"            float m = mask_tex.Sample(textureSampler, v_in.uv + o * texel * smooth_r).a;\n"
-	"            cov = max(cov, g * m);\n"
-	"        }\n"
-	"    }\n"
-
-	"    float lo = thr - soft;\n"
-	"    float hi = min(thr + soft, 1.0);\n"
-	"    float a = smoothstep(lo, hi, cov);\n"
+	"    float alpha = smoothstep(0.0, max(soft, 0.001), edge);\n"
+	"    alpha = saturate(alpha * strength);\n"
 
 	"    if (debug > 0.5)\n"
-	"        return float4(a, a, a, 1.0);\n"
+	"        return float4(edge, edge, edge, 1.0);\n"
 
-	"    return float4(lerp(c.rgb, out_color.rgb, a * strength), 1.0);\n"
+	"    float3 result = lerp(original.rgb, out_color.rgb, alpha);\n"
+	"    return float4(result, original.a);\n"
 	"}\n"
 
-	"technique Detect {\n"
-	"    pass {\n"
+	"technique Draw\n"
+	"{\n"
+	"    pass\n"
+	"    {\n"
 	"        vertex_shader = VSDefault(v_in);\n"
-	"        pixel_shader = PSDetect(v_in);\n"
-	"    }\n"
-	"}\n"
-
-	"technique Thin {\n"
-	"    pass {\n"
-	"        vertex_shader = VSDefault(v_in);\n"
-	"        pixel_shader = PSThin(v_in);\n"
-	"    }\n"
-	"}\n"
-
-	"technique Bridge {\n"
-	"    pass {\n"
-	"        vertex_shader = VSDefault(v_in);\n"
-	"        pixel_shader = PSBridge(v_in);\n"
-	"    }\n"
-	"}\n"
-
-	"technique Final {\n"
-	"    pass {\n"
-	"        vertex_shader = VSDefault(v_in);\n"
-	"        pixel_shader = PSFinal(v_in);\n"
+	"        pixel_shader = PSOutline(v_in);\n"
 	"    }\n"
 	"}\n";
 
-/* ============================================================
- * FILTER STRUCTURE
- * ============================================================ */
-
 struct outline_filter {
 	obs_source_t *source;
-
 	gs_effect_t *effect;
 
-	gs_texrender_t *tr_full;
-	gs_texrender_t *tr_thin;
-	gs_texrender_t *tr_bridge;
-
 	gs_eparam_t *p_image;
-	gs_eparam_t *p_mask;
 	gs_eparam_t *p_texel;
 	gs_eparam_t *p_target;
 	gs_eparam_t *p_out;
 	gs_eparam_t *p_tol;
-
-	gs_eparam_t *p_fill_lo;
-	gs_eparam_t *p_gap_step;
+	gs_eparam_t *p_near;
+	gs_eparam_t *p_far;
 	gs_eparam_t *p_bridge;
-	gs_eparam_t *p_smooth_r;
-
-	gs_eparam_t *p_thr;
 	gs_eparam_t *p_soft;
 	gs_eparam_t *p_strength;
 	gs_eparam_t *p_debug;
@@ -220,22 +139,13 @@ struct outline_filter {
 	float trust;
 	float gap;
 	float bridge;
+	float thickness;
 	float smooth_r;
-	float thr;
 	float soft;
 	float strength;
 
 	bool debug;
 };
-
-/* ============================================================
- * HELPERS
- * ============================================================ */
-
-static float lerpf(float a, float b, float t)
-{
-	return a + (b - a) * t;
-}
 
 static const char *of_get_name(void *unused)
 {
@@ -243,122 +153,51 @@ static const char *of_get_name(void *unused)
 	return "Valorant Outline Smooth";
 }
 
-/* Vérifie que tous les paramètres du shader existent. */
-
-static bool check_effect_params(struct outline_filter *f)
+static bool check_params(struct outline_filter *f)
 {
-#define CHECK_PARAM(p) \
-	if (!f->p) { \
-		blog(LOG_ERROR, "[outline-smooth] Missing shader parameter: " #p); \
-		return false; \
+	if (!f->p_image || !f->p_texel ||
+	    !f->p_target || !f->p_out ||
+	    !f->p_tol || !f->p_near ||
+	    !f->p_far || !f->p_bridge ||
+	    !f->p_soft || !f->p_strength ||
+	    !f->p_debug) {
+		blog(LOG_ERROR, "[outline-smooth] Missing shader parameter");
+		return false;
 	}
-
-	CHECK_PARAM(p_image);
-	CHECK_PARAM(p_mask);
-	CHECK_PARAM(p_texel);
-	CHECK_PARAM(p_target);
-	CHECK_PARAM(p_out);
-	CHECK_PARAM(p_tol);
-	CHECK_PARAM(p_fill_lo);
-	CHECK_PARAM(p_gap_step);
-	CHECK_PARAM(p_bridge);
-	CHECK_PARAM(p_smooth_r);
-	CHECK_PARAM(p_thr);
-	CHECK_PARAM(p_soft);
-	CHECK_PARAM(p_strength);
-	CHECK_PARAM(p_debug);
-
-#undef CHECK_PARAM
 
 	return true;
 }
-
-/*
- * IMPORTANT :
- * Tous les paramètres numériques sont initialisés avant chaque
- * technique, car leurs valeurs peuvent être réinitialisées
- * après l'exécution d'une technique OBS.
- */
-
-static void set_shader_params(
-	struct outline_filter *f,
-	const struct vec2 *texel,
-	float fill_lo,
-	float gap_step)
-{
-	gs_effect_set_vec2(f->p_texel, texel);
-
-	gs_effect_set_vec4(f->p_target, &f->target_color);
-	gs_effect_set_vec4(f->p_out, &f->out_color);
-
-	gs_effect_set_float(f->p_tol, f->tolerance);
-
-	gs_effect_set_float(f->p_fill_lo, fill_lo);
-	gs_effect_set_float(f->p_gap_step, gap_step);
-
-	gs_effect_set_float(f->p_bridge, f->bridge);
-	gs_effect_set_float(f->p_smooth_r, f->smooth_r);
-
-	gs_effect_set_float(f->p_thr, f->thr);
-	gs_effect_set_float(f->p_soft, f->soft);
-	gs_effect_set_float(f->p_strength, f->strength);
-
-	gs_effect_set_float(
-		f->p_debug,
-		f->debug ? 1.0f : 0.0f);
-}
-
-/* ============================================================
- * UPDATE
- * ============================================================ */
 
 static void of_update(void *data, obs_data_t *s)
 {
 	struct outline_filter *f = data;
 
-	vec4_from_rgba(
-		&f->target_color,
-		(uint32_t)obs_data_get_int(s, "color") |
-			0xFF000000u);
+	uint32_t color = (uint32_t)obs_data_get_int(s, "color");
+	uint32_t out_color = (uint32_t)obs_data_get_int(s, "out_color");
 
-	vec4_from_rgba(
-		&f->out_color,
-		(uint32_t)obs_data_get_int(s, "out_color") |
-			0xFF000000u);
+	vec4_from_rgba(&f->target_color, color | 0xFF000000u);
+	vec4_from_rgba(&f->out_color, out_color | 0xFF000000u);
 
-	f->tolerance =
-		(float)obs_data_get_double(s, "tolerance");
+	f->tolerance = (float)obs_data_get_double(s, "tolerance");
+	f->trust = (float)obs_data_get_double(s, "trust");
+	f->gap = (float)obs_data_get_double(s, "gap");
+	f->bridge = (float)obs_data_get_double(s, "bridge");
+	f->thickness = (float)obs_data_get_double(s, "thickness");
+	f->smooth_r = (float)obs_data_get_double(s, "smooth_r");
+	f->soft = (float)obs_data_get_double(s, "soft");
+	f->strength = (float)obs_data_get_double(s, "strength");
 
-	f->trust =
-		(float)obs_data_get_double(s, "trust");
+	f->debug = obs_data_get_bool(s, "debug");
 
-	f->gap =
-		(float)obs_data_get_double(s, "gap");
-
-	f->bridge =
-		(float)obs_data_get_double(s, "bridge");
-
-	f->smooth_r =
-		(float)obs_data_get_double(s, "smooth_r");
-
-	float thickness =
-		(float)obs_data_get_double(s, "thickness");
-
-	f->thr = lerpf(0.95f, 0.35f, thickness);
-
-	f->soft =
-		(float)obs_data_get_double(s, "soft");
-
-	f->strength =
-		(float)obs_data_get_double(s, "strength");
-
-	f->debug =
-		obs_data_get_bool(s, "debug");
+	f->tolerance = fmaxf(0.001f, fminf(f->tolerance, 1.0f));
+	f->trust = fmaxf(0.0f, fminf(f->trust, 1.0f));
+	f->gap = fmaxf(2.0f, fminf(f->gap, 24.0f));
+	f->bridge = fmaxf(0.0f, fminf(f->bridge, 1.0f));
+	f->thickness = fmaxf(0.0f, fminf(f->thickness, 1.0f));
+	f->smooth_r = fmaxf(0.5f, fminf(f->smooth_r, 2.0f));
+	f->soft = fmaxf(0.001f, fminf(f->soft, 0.4f));
+	f->strength = fmaxf(0.0f, fminf(f->strength, 1.0f));
 }
-
-/* ============================================================
- * CREATE
- * ============================================================ */
 
 static void *of_create(obs_data_t *settings, obs_source_t *source)
 {
@@ -376,35 +215,22 @@ static void *of_create(obs_data_t *settings, obs_source_t *source)
 		&err);
 
 	if (!f->effect) {
-		blog(LOG_ERROR,
-		     "[outline-smooth] Shader error: %s",
+		blog(LOG_ERROR, "[outline-smooth] Shader error: %s",
 		     err ? err : "unknown");
 	} else {
+		f->p_image = gs_effect_get_param_by_name(f->effect, "image");
+		f->p_texel = gs_effect_get_param_by_name(f->effect, "texel");
+		f->p_target = gs_effect_get_param_by_name(f->effect, "target_color");
+		f->p_out = gs_effect_get_param_by_name(f->effect, "out_color");
+		f->p_tol = gs_effect_get_param_by_name(f->effect, "tolerance");
+		f->p_near = gs_effect_get_param_by_name(f->effect, "near_radius");
+		f->p_far = gs_effect_get_param_by_name(f->effect, "far_radius");
+		f->p_bridge = gs_effect_get_param_by_name(f->effect, "bridge");
+		f->p_soft = gs_effect_get_param_by_name(f->effect, "soft");
+		f->p_strength = gs_effect_get_param_by_name(f->effect, "strength");
+		f->p_debug = gs_effect_get_param_by_name(f->effect, "debug");
 
-#define P(n) gs_effect_get_param_by_name(f->effect, n)
-
-		f->p_image = P("image");
-		f->p_mask = P("mask_tex");
-		f->p_texel = P("texel");
-
-		f->p_target = P("target_color");
-		f->p_out = P("out_color");
-		f->p_tol = P("tolerance");
-
-		f->p_fill_lo = P("fill_lo");
-		f->p_gap_step = P("gap_step");
-
-		f->p_bridge = P("bridge");
-		f->p_smooth_r = P("smooth_r");
-
-		f->p_thr = P("thr");
-		f->p_soft = P("soft");
-		f->p_strength = P("strength");
-		f->p_debug = P("debug");
-
-#undef P
-
-		if (!check_effect_params(f)) {
+		if (!check_params(f)) {
 			gs_effect_destroy(f->effect);
 			f->effect = NULL;
 		}
@@ -412,57 +238,39 @@ static void *of_create(obs_data_t *settings, obs_source_t *source)
 
 	bfree(err);
 
-	f->tr_full = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
-	f->tr_thin = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
-	f->tr_bridge = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
-
-	if (!f->tr_full || !f->tr_thin || !f->tr_bridge) {
-		blog(LOG_ERROR,
-		     "[outline-smooth] Texture allocation failed");
-	}
-
 	obs_leave_graphics();
+
+	if (!f->effect) {
+		bfree(f);
+		return NULL;
+	}
 
 	of_update(f, settings);
 
 	return f;
 }
 
-/* ============================================================
- * DESTROY
- * ============================================================ */
-
 static void of_destroy(void *data)
 {
 	struct outline_filter *f = data;
+
+	if (!f)
+		return;
 
 	obs_enter_graphics();
 
 	if (f->effect)
 		gs_effect_destroy(f->effect);
 
-	if (f->tr_full)
-		gs_texrender_destroy(f->tr_full);
-
-	if (f->tr_thin)
-		gs_texrender_destroy(f->tr_thin);
-
-	if (f->tr_bridge)
-		gs_texrender_destroy(f->tr_bridge);
-
 	obs_leave_graphics();
 
 	bfree(f);
 }
 
-/* ============================================================
- * DEFAULT SETTINGS
- * ============================================================ */
-
 static void of_defaults(obs_data_t *s)
 {
-	obs_data_set_default_int(s, "color", 0xFFFF3CC8);
-	obs_data_set_default_int(s, "out_color", 0xFFFF3CC8);
+	obs_data_set_default_int(s, "color", 0xC83CFF);
+	obs_data_set_default_int(s, "out_color", 0xC83CFF);
 
 	obs_data_set_default_double(s, "tolerance", 0.40);
 	obs_data_set_default_double(s, "trust", 0.60);
@@ -478,10 +286,6 @@ static void of_defaults(obs_data_t *s)
 
 	obs_data_set_default_bool(s, "debug", false);
 }
-
-/* ============================================================
- * PROPERTIES
- * ============================================================ */
 
 static obs_properties_t *of_properties(void *data)
 {
@@ -500,7 +304,7 @@ static obs_properties_t *of_properties(void *data)
 
 	obs_properties_add_float_slider(
 		p, "trust",
-		"Confiance (rejette smokes/utilitaires)",
+		"Confiance",
 		0.0, 1.0, 0.01);
 
 	obs_properties_add_float_slider(
@@ -519,7 +323,7 @@ static obs_properties_t *of_properties(void *data)
 
 	obs_properties_add_float_slider(
 		p, "thickness",
-		"Epaisseur (0 = tres fin)",
+		"Epaisseur",
 		0.0, 1.0, 0.01);
 
 	obs_properties_add_float_slider(
@@ -539,134 +343,36 @@ static obs_properties_t *of_properties(void *data)
 
 	obs_properties_add_bool(
 		p, "debug",
-		"Afficher le masque (reglage)");
+		"Afficher le masque");
 
 	return p;
 }
 
-/* ============================================================
- * DRAW PASS
- * ============================================================ */
-
-static bool draw_pass(
-	struct outline_filter *f,
-	gs_texrender_t *dst,
-	uint32_t dw,
-	uint32_t dh,
-	gs_texture_t *src,
-	const char *tech)
-{
-	if (!dst || !src)
-		return false;
-
-	gs_texrender_reset(dst);
-
-	if (!gs_texrender_begin(dst, dw, dh))
-		return false;
-
-	struct vec4 clear;
-	vec4_zero(&clear);
-
-	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
-
-	gs_ortho(
-		0.0f, (float)dw,
-		0.0f, (float)dh,
-		-100.0f, 100.0f);
-
-	gs_blend_state_push();
-
-	gs_blend_function(
-		GS_BLEND_ONE,
-		GS_BLEND_ZERO);
-
-	/* Image source de cette passe. */
-	gs_effect_set_texture(f->p_image, src);
-
-	/*
-	 * Toutes les valeurs nécessaires doivent être définies
-	 * par l'appelant immédiatement avant cette fonction.
-	 */
-
-	while (gs_effect_loop(f->effect, tech)) {
-		gs_draw_sprite(src, 0, dw, dh);
-	}
-
-	gs_blend_state_pop();
-
-	gs_texrender_end(dst);
-
-	return true;
-}
-
-/* ============================================================
- * MAIN RENDER
- * ============================================================ */
-
 static void of_render(void *data, gs_effect_t *unused)
 {
-	(void)unused;
+	UNUSED_PARAMETER(unused);
 
 	struct outline_filter *f = data;
 
-	if (!f->effect ||
-	    !f->tr_full ||
-	    !f->tr_thin ||
-	    !f->tr_bridge) {
-
+	if (!f || !f->effect) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
 
-	obs_source_t *target =
-		obs_filter_get_target(f->source);
+	obs_source_t *target = obs_filter_get_target(f->source);
 
 	if (!target) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
 
-	uint32_t w =
-		obs_source_get_base_width(target);
+	uint32_t width = obs_source_get_base_width(target);
+	uint32_t height = obs_source_get_base_height(target);
 
-	uint32_t h =
-		obs_source_get_base_height(target);
-
-	if (!w || !h) {
+	if (!width || !height) {
 		obs_source_skip_video_filter(f->source);
 		return;
 	}
-
-	uint32_t hw = w / 2 > 0 ? w / 2 : 1;
-	uint32_t hh = h / 2 > 0 ? h / 2 : 1;
-
-	/* Les texels sont différents selon la résolution. */
-
-	struct vec2 texel_full;
-	struct vec2 texel_half;
-
-	vec2_set(
-		&texel_full,
-		1.0f / (float)w,
-		1.0f / (float)h);
-
-	vec2_set(
-		&texel_half,
-		1.0f / (float)hw,
-		1.0f / (float)hh);
-
-	float tol_eff =
-		f->tolerance * lerpf(1.0f, 0.65f, f->trust);
-
-	float fill_lo =
-		lerpf(0.50f, 0.30f, f->trust);
-
-	float gap_step =
-		f->gap / 12.0f;
-
-	/* ========================================================
-	 * PASS 1 : DETECT
-	 * ======================================================== */
 
 	if (!obs_source_process_filter_begin(
 		    f->source,
@@ -675,135 +381,33 @@ static void of_render(void *data, gs_effect_t *unused)
 		return;
 	}
 
-	/* Valeurs de la passe Detect. */
+	struct vec2 texel;
 
-	f->tolerance = tol_eff;
+	vec2_set(
+		&texel,
+		1.0f / (float)width,
+		1.0f / (float)height);
 
-	set_shader_params(
-		f,
-		&texel_full,
-		fill_lo,
-		gap_step);
+	float effective_tolerance =
+		f->tolerance * (1.0f - 0.35f * f->trust);
 
-	gs_texrender_reset(f->tr_full);
+	float near_radius =
+		(0.5f + f->thickness * 2.5f) * f->smooth_r;
 
-	if (!gs_texrender_begin(f->tr_full, w, h)) {
-		obs_source_skip_video_filter(f->source);
-		return;
-	}
+	float far_radius =
+		fmaxf(near_radius, f->gap * 0.25f * f->smooth_r);
 
-	struct vec4 clear;
-	vec4_zero(&clear);
+	gs_effect_set_vec2(f->p_texel, &texel);
+	gs_effect_set_vec4(f->p_target, &f->target_color);
+	gs_effect_set_vec4(f->p_out, &f->out_color);
 
-	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
-
-	gs_ortho(
-		0.0f, (float)w,
-		0.0f, (float)h,
-		-100.0f, 100.0f);
-
-	gs_blend_state_push();
-
-	gs_blend_function(
-		GS_BLEND_ONE,
-		GS_BLEND_ZERO);
-
-	obs_source_process_filter_tech_end(
-		f->source,
-		f->effect,
-		w,
-		h,
-		"Detect");
-
-	gs_blend_state_pop();
-
-	gs_texrender_end(f->tr_full);
-
-	gs_texture_t *tex_full =
-		gs_texrender_get_texture(f->tr_full);
-
-	if (!tex_full) {
-		obs_source_skip_video_filter(f->source);
-		return;
-	}
-
-	/* ========================================================
-	 * PASS 2 : THIN
-	 * ======================================================== */
-
-	set_shader_params(
-		f,
-		&texel_half,
-		fill_lo,
-		gap_step);
-
-	if (!draw_pass(
-		    f,
-		    f->tr_thin,
-		    hw,
-		    hh,
-		    tex_full,
-		    "Thin")) {
-
-		obs_source_skip_video_filter(f->source);
-		return;
-	}
-
-	gs_texture_t *tex_thin =
-		gs_texrender_get_texture(f->tr_thin);
-
-	if (!tex_thin) {
-		obs_source_skip_video_filter(f->source);
-		return;
-	}
-
-	/* ========================================================
-	 * PASS 3 : BRIDGE
-	 * ======================================================== */
-
-	set_shader_params(
-		f,
-		&texel_half,
-		fill_lo,
-		gap_step);
-
-	if (!draw_pass(
-		    f,
-		    f->tr_bridge,
-		    hw,
-		    hh,
-		    tex_thin,
-		    "Bridge")) {
-
-		obs_source_skip_video_filter(f->source);
-		return;
-	}
-
-	gs_texture_t *tex_bridge =
-		gs_texrender_get_texture(f->tr_bridge);
-
-	if (!tex_bridge) {
-		obs_source_skip_video_filter(f->source);
-		return;
-	}
-
-	/* ========================================================
-	 * PASS 4 : FINAL
-	 * ======================================================== */
-
-	gs_effect_set_texture(
-		f->p_image,
-		tex_full);
-
-	gs_effect_set_texture(
-		f->p_mask,
-		tex_bridge);
-
-	set_shader_params(
-		f,
-		&texel_full,
-		fill_lo,
-		gap_step);
+	gs_effect_set_float(f->p_tol, effective_tolerance);
+	gs_effect_set_float(f->p_near, near_radius);
+	gs_effect_set_float(f->p_far, far_radius);
+	gs_effect_set_float(f->p_bridge, f->bridge);
+	gs_effect_set_float(f->p_soft, f->soft);
+	gs_effect_set_float(f->p_strength, f->strength);
+	gs_effect_set_float(f->p_debug, f->debug ? 1.0f : 0.0f);
 
 	gs_blend_state_push();
 
@@ -811,31 +415,26 @@ static void of_render(void *data, gs_effect_t *unused)
 		GS_BLEND_ONE,
 		GS_BLEND_INVSRCALPHA);
 
-	while (gs_effect_loop(f->effect, "Final")) {
-		gs_draw_sprite(tex_full, 0, w, h);
-	}
+	obs_source_process_filter_tech_end(
+		f->source,
+		f->effect,
+		0,
+		0,
+		"Draw");
 
 	gs_blend_state_pop();
 }
 
-/* ============================================================
- * OBS REGISTRATION
- * ============================================================ */
-
 static struct obs_source_info outline_filter_info = {
 	.id = "valorant_outline_smooth",
-
 	.type = OBS_SOURCE_TYPE_FILTER,
-
 	.output_flags = OBS_SOURCE_VIDEO,
-
 	.get_name = of_get_name,
 	.create = of_create,
 	.destroy = of_destroy,
 	.update = of_update,
 	.get_defaults = of_defaults,
 	.get_properties = of_properties,
-
 	.video_render = of_render,
 };
 
@@ -843,9 +442,7 @@ bool obs_module_load(void)
 {
 	obs_register_source(&outline_filter_info);
 
-	blog(
-		LOG_INFO,
-		"[outline-smooth] v5 loaded");
+	blog(LOG_INFO, "[outline-smooth] v6 loaded");
 
 	return true;
 }
