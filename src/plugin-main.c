@@ -6,10 +6,39 @@
 
 #include <obs-module.h>
 #include <obs.h>
-#include <graphics/graphics.h>
+#include <stdint.h>
 #include <math.h>
 #include <string.h>
 #include <stdio.h>
+
+/* Forward declarations des types graphiques OBS */
+struct gs_effect;
+struct gs_texture;
+struct gs_render_target;
+struct gs_eparam;
+struct vec4 { float x, y, z, w; };
+typedef struct gs_effect gs_effect_t;
+typedef struct gs_texture gs_texture_t;
+typedef struct gs_render_target gs_render_target_t;
+typedef struct gs_eparam gs_eparam_t;
+
+/* Declarations des fonctions graphiques avec signatures OBS reelles */
+gs_effect_t *gs_effect_create(const char *vertex, const char *pixel, const char *name);
+void gs_effect_destroy(gs_effect_t *effect);
+gs_eparam_t *gs_effect_get_param_by_name(gs_effect_t *effect, const char *name);
+void gs_effect_set_texture(gs_eparam_t *param, gs_texture_t *texture);
+void gs_effect_set_vec4(gs_eparam_t *param, const struct vec4 *val);
+void gs_effect_set_float(gs_eparam_t *param, float val);
+void gs_effect_draw(gs_effect_t *effect, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+gs_render_target_t *gs_render_target_create(uint32_t w, uint32_t h, int format, int zformat);
+void gs_render_target_destroy(gs_render_target_t *rt);
+uint32_t gs_render_target_get_width(gs_render_target_t *rt);
+uint32_t gs_render_target_get_height(gs_render_target_t *rt);
+gs_texture_t *gs_render_target_get_texture(gs_render_target_t *rt);
+void gs_render_target_set(gs_render_target_t *rt);
+
+#define GS_RGBA 1
+#define GS_ZS_NONE 0
 
 #define PASS_DETECT   0
 #define PASS_CLOSE    1
@@ -260,16 +289,24 @@ static void filter_render(void *data, gs_effect_t *effect)
 	gs_render_target_set(NULL);
 	filter->source_tex = gs_render_target_get_texture(filter->rt_source);
 
+	/* Couleur du contour en vec4 */
+	struct vec4 cc;
+	cc.x = (float)((filter->contour_color >> 16) & 0xFF) / 255.0f;
+	cc.y = (float)((filter->contour_color >> 8) & 0xFF) / 255.0f;
+	cc.z = (float)(filter->contour_color & 0xFF) / 255.0f;
+	cc.w = 1.0f;
+
 	/* --- Passe 1 : Detection --- */
 	gs_effect_t *eff = filter->effect[PASS_DETECT];
 	if (eff) {
-		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "sourceTex"), filter->source_tex);
-		gs_effect_set_vec4(gs_effect_get_param_by_name(eff, "contourColor"),
-			(float)((filter->contour_color >> 16) & 0xFF) / 255.0f,
-			(float)((filter->contour_color >> 8) & 0xFF) / 255.0f,
-			(float)(filter->contour_color & 0xFF) / 255.0f, 1.0f);
-		gs_effect_set_float(gs_effect_get_param_by_name(eff, "tolerance"), filter->tolerance);
-		gs_effect_set_float(gs_effect_get_param_by_name(eff, "confidence"), filter->confidence);
+		gs_eparam_t *p = gs_effect_get_param_by_name(eff, "sourceTex");
+		gs_effect_set_texture(p, filter->source_tex);
+		p = gs_effect_get_param_by_name(eff, "contourColor");
+		gs_effect_set_vec4(p, &cc);
+		p = gs_effect_get_param_by_name(eff, "tolerance");
+		gs_effect_set_float(p, filter->tolerance);
+		p = gs_effect_get_param_by_name(eff, "confidence");
+		gs_effect_set_float(p, filter->confidence);
 		gs_render_target_set(filter->rt_mask);
 		gs_effect_draw(eff, 0, 0, w, h);
 		gs_render_target_set(NULL);
@@ -278,9 +315,12 @@ static void filter_render(void *data, gs_effect_t *effect)
 	/* --- Passe 2 : Fermeture des trous --- */
 	eff = filter->effect[PASS_CLOSE];
 	if (eff) {
-		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "maskTex"), gs_render_target_get_texture(filter->rt_mask));
-		gs_effect_set_float(gs_effect_get_param_by_name(eff, "link_distance"), filter->link_distance);
-		gs_effect_set_float(gs_effect_get_param_by_name(eff, "link_strength"), filter->link_strength);
+		gs_eparam_t *p = gs_effect_get_param_by_name(eff, "maskTex");
+		gs_effect_set_texture(p, gs_render_target_get_texture(filter->rt_mask));
+		p = gs_effect_get_param_by_name(eff, "link_distance");
+		gs_effect_set_float(p, filter->link_distance);
+		p = gs_effect_get_param_by_name(eff, "link_strength");
+		gs_effect_set_float(p, filter->link_strength);
 		gs_render_target_set(filter->rt_closed);
 		gs_effect_draw(eff, 0, 0, w, h);
 		gs_render_target_set(NULL);
@@ -289,24 +329,28 @@ static void filter_render(void *data, gs_effect_t *effect)
 	/* --- Passe 3 : Contour uniforme --- */
 	eff = filter->effect[PASS_OUTLINE];
 	if (eff) {
-		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "maskTex"), gs_render_target_get_texture(filter->rt_closed));
-		gs_effect_set_float(gs_effect_get_param_by_name(eff, "thickness"), filter->thickness);
-		gs_effect_set_float(gs_effect_get_param_by_name(eff, "smoothing"), filter->smoothing);
+		gs_eparam_t *p = gs_effect_get_param_by_name(eff, "maskTex");
+		gs_effect_set_texture(p, gs_render_target_get_texture(filter->rt_closed));
+		p = gs_effect_get_param_by_name(eff, "thickness");
+		gs_effect_set_float(p, filter->thickness);
+		p = gs_effect_get_param_by_name(eff, "smoothing");
+		gs_effect_set_float(p, filter->smoothing);
 		gs_render_target_set(filter->rt_outline);
 		gs_effect_draw(eff, 0, 0, w, h);
 		gs_render_target_set(NULL);
 	}
 
-	/* --- Passe 4 : Composite sur l'original (target actuel = sortie OBS) --- */
+	/* --- Passe 4 : Composite sur l'original --- */
 	eff = filter->effect[PASS_COMPOSITE];
 	if (eff) {
-		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "sourceTex"), filter->source_tex);
-		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "outlineTex"), gs_render_target_get_texture(filter->rt_outline));
-		gs_effect_set_vec4(gs_effect_get_param_by_name(eff, "contourColor"),
-			(float)((filter->contour_color >> 16) & 0xFF) / 255.0f,
-			(float)((filter->contour_color >> 8) & 0xFF) / 255.0f,
-			(float)(filter->contour_color & 0xFF) / 255.0f, 1.0f);
-		gs_effect_set_float(gs_effect_get_param_by_name(eff, "thickness"), filter->thickness);
+		gs_eparam_t *p = gs_effect_get_param_by_name(eff, "sourceTex");
+		gs_effect_set_texture(p, filter->source_tex);
+		p = gs_effect_get_param_by_name(eff, "outlineTex");
+		gs_effect_set_texture(p, gs_render_target_get_texture(filter->rt_outline));
+		p = gs_effect_get_param_by_name(eff, "contourColor");
+		gs_effect_set_vec4(p, &cc);
+		p = gs_effect_get_param_by_name(eff, "thickness");
+		gs_effect_set_float(p, filter->thickness);
 		gs_effect_draw(eff, 0, 0, w, h);
 	}
 }
