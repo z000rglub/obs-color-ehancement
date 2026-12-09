@@ -6,15 +6,35 @@
 
 #include <obs-module.h>
 #include <obs.h>
-#include <graphics/gs-effect.h>
-#include <graphics/gs-texture.h>
-#include <graphics/gs-rendertarget.h>
-#include <graphics/gs-matrix.h>
-#include <graphics/gs-shader.h>
-#include <graphics/gs-stateblock.h>
-#include <graphics/gs-material.h>
-#include <graphics/gs-epass.h>
-#include <graphics/gs-epipeline.h>
+/* Forward declarations des types graphiques OBS (evite les problemes de chemin d'inclusion) */
+struct gs_effect;
+struct gs_texture;
+struct gs_render_target;
+typedef struct gs_effect gs_effect_t;
+typedef struct gs_texture gs_texture_t;
+typedef struct gs_render_target gs_render_target_t;
+
+/* Constantes graphiques OBS */
+#define GS_RGBA 1
+#define GS_ZS_NONE 0
+
+/* Declarations des fonctions graphiques dont on a besoin */
+gs_effect_t *gs_effect_create(const char *vertex, const char *pixel, const char *name);
+void gs_effect_destroy(gs_effect_t *effect);
+void *gs_effect_get_param_by_name(gs_effect_t *effect, const char *name);
+void gs_effect_set_texture(void *param, gs_texture_t *texture);
+void gs_effect_set_vec4(void *param, float x, float y, float z, float w);
+void gs_effect_set_float(void *param, float val);
+void gs_effect_draw(gs_effect_t *effect, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+gs_render_target_t *gs_render_target_create(uint32_t w, uint32_t h, int format, int zformat);
+void gs_render_target_destroy(gs_render_target_t *rt);
+uint32_t gs_render_target_get_width(gs_render_target_t *rt);
+uint32_t gs_render_target_get_height(gs_render_target_t *rt);
+gs_texture_t *gs_render_target_get_texture(gs_render_target_t *rt);
+void gs_render_target_set(gs_render_target_t *rt);
+uint32_t gs_texture_get_width(gs_texture_t *tex);
+uint32_t gs_texture_get_height(gs_texture_t *tex);
+
 #include <math.h>
 #include <string.h>
 
