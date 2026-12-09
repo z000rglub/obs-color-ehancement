@@ -6,40 +6,10 @@
 
 #include <obs-module.h>
 #include <obs.h>
-/* Forward declarations des types graphiques OBS (evite les problemes de chemin d'inclusion) */
-struct gs_effect;
-struct gs_texture;
-struct gs_render_target;
-typedef struct gs_effect gs_effect_t;
-typedef struct gs_texture gs_texture_t;
-typedef struct gs_render_target gs_render_target_t;
-
-/* Constantes graphiques OBS */
-#define GS_RGBA 1
-#define GS_ZS_NONE 0
-
-/* Declarations des fonctions graphiques dont on a besoin */
-gs_effect_t *gs_effect_create(const char *vertex, const char *pixel, const char *name);
-void gs_effect_destroy(gs_effect_t *effect);
-void *gs_effect_get_param_by_name(gs_effect_t *effect, const char *name);
-void gs_effect_set_texture(void *param, gs_texture_t *texture);
-void gs_effect_set_vec4(void *param, float x, float y, float z, float w);
-void gs_effect_set_float(void *param, float val);
-void gs_effect_draw(gs_effect_t *effect, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-gs_render_target_t *gs_render_target_create(uint32_t w, uint32_t h, int format, int zformat);
-void gs_render_target_destroy(gs_render_target_t *rt);
-uint32_t gs_render_target_get_width(gs_render_target_t *rt);
-uint32_t gs_render_target_get_height(gs_render_target_t *rt);
-gs_texture_t *gs_render_target_get_texture(gs_render_target_t *rt);
-void gs_render_target_set(gs_render_target_t *rt);
-uint32_t gs_texture_get_width(gs_texture_t *tex);
-uint32_t gs_texture_get_height(gs_texture_t *tex);
-
+#include <graphics/graphics.h>
 #include <math.h>
 #include <string.h>
-
-#define MODULE_NAME "obs-outline-smooth"
-#define MODULE_DESC "Valorant Outline Smooth - filtre contour continu pour OBS"
+#include <stdio.h>
 
 #define PASS_DETECT   0
 #define PASS_CLOSE    1
@@ -53,6 +23,7 @@ struct outline_filter {
 	gs_render_target_t *rt_mask;
 	gs_render_target_t *rt_closed;
 	gs_render_target_t *rt_outline;
+	gs_render_target_t *rt_source;
 	gs_texture_t *source_tex;
 	uint32_t contour_color;
 	float    tolerance;
@@ -63,6 +34,9 @@ struct outline_filter {
 	float    smoothing;
 	bool     show_mask;
 };
+
+static void filter_update(void *data, obs_data_t *settings);
+
 static const char *vertex_shader =
 "cbuffer PerFrame : register(b0) { float4x4 view_proj; }\n"
 "struct VS_IN { float3 pos : POSITION; float2 tex : TEXCOORD0; };\n"
@@ -214,6 +188,7 @@ static void filter_destroy(void *data)
 	if (filter->rt_mask) gs_render_target_destroy(filter->rt_mask);
 	if (filter->rt_closed) gs_render_target_destroy(filter->rt_closed);
 	if (filter->rt_outline) gs_render_target_destroy(filter->rt_outline);
+	if (filter->rt_source) gs_render_target_destroy(filter->rt_source);
 	bfree(filter);
 }
 
@@ -243,38 +218,52 @@ static void filter_update(void *data, obs_data_t *settings)
 	if (filter->rt_mask) gs_render_target_destroy(filter->rt_mask);
 	if (filter->rt_closed) gs_render_target_destroy(filter->rt_closed);
 	if (filter->rt_outline) gs_render_target_destroy(filter->rt_outline);
-	uint32_t w = obs_source_get_base_width(source);
-	uint32_t h = obs_source_get_base_height(source);
+	if (filter->rt_source) gs_render_target_destroy(filter->rt_source);
+	obs_source_t *parent = obs_filter_get_parent(filter->source);
+	uint32_t w = parent ? obs_source_get_width(parent) : 1920;
+	uint32_t h = parent ? obs_source_get_height(parent) : 1080;
 	if (w == 0 || h == 0) { w = 1920; h = 1080; }
 	filter->rt_mask = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
 	filter->rt_closed = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
 	filter->rt_outline = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
+	filter->rt_source = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
 }
 
-static void filter_render(void *data, uint32_t effect_flags, gs_epass_t *pass)
+static void filter_render(void *data, gs_effect_t *effect)
 {
+	UNUSED_PARAMETER(effect);
 	struct outline_filter *filter = data;
 	if (!filter) return;
 
-	gs_texture_t *src = obs_filter_get_source_texture(obs_filter_get_source(filter->source));
-	if (!src) return;
+	obs_source_t *parent = obs_filter_get_parent(filter->source);
+	if (!parent || obs_source_removed(parent)) return;
 
-	uint32_t w = gs_texture_get_width(src);
-	uint32_t h = gs_texture_get_height(src);
+	uint32_t w = obs_source_get_width(parent);
+	uint32_t h = obs_source_get_height(parent);
+	if (!w || !h) return;
 
 	if (filter->rt_mask && (gs_render_target_get_width(filter->rt_mask) != w ||
 		gs_render_target_get_height(filter->rt_mask) != h)) {
 		gs_render_target_destroy(filter->rt_mask);
 		gs_render_target_destroy(filter->rt_closed);
 		gs_render_target_destroy(filter->rt_outline);
+		gs_render_target_destroy(filter->rt_source);
 		filter->rt_mask = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
 		filter->rt_closed = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
 		filter->rt_outline = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
+		filter->rt_source = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
 	}
 
+	/* Copie la source parent dans rt_source */
+	gs_render_target_set(filter->rt_source);
+	obs_source_video_render(parent);
+	gs_render_target_set(NULL);
+	filter->source_tex = gs_render_target_get_texture(filter->rt_source);
+
+	/* --- Passe 1 : Detection --- */
 	gs_effect_t *eff = filter->effect[PASS_DETECT];
 	if (eff) {
-		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "sourceTex"), src);
+		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "sourceTex"), filter->source_tex);
 		gs_effect_set_vec4(gs_effect_get_param_by_name(eff, "contourColor"),
 			(float)((filter->contour_color >> 16) & 0xFF) / 255.0f,
 			(float)((filter->contour_color >> 8) & 0xFF) / 255.0f,
@@ -286,6 +275,7 @@ static void filter_render(void *data, uint32_t effect_flags, gs_epass_t *pass)
 		gs_render_target_set(NULL);
 	}
 
+	/* --- Passe 2 : Fermeture des trous --- */
 	eff = filter->effect[PASS_CLOSE];
 	if (eff) {
 		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "maskTex"), gs_render_target_get_texture(filter->rt_mask));
@@ -296,6 +286,7 @@ static void filter_render(void *data, uint32_t effect_flags, gs_epass_t *pass)
 		gs_render_target_set(NULL);
 	}
 
+	/* --- Passe 3 : Contour uniforme --- */
 	eff = filter->effect[PASS_OUTLINE];
 	if (eff) {
 		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "maskTex"), gs_render_target_get_texture(filter->rt_closed));
@@ -306,9 +297,10 @@ static void filter_render(void *data, uint32_t effect_flags, gs_epass_t *pass)
 		gs_render_target_set(NULL);
 	}
 
+	/* --- Passe 4 : Composite sur l'original (target actuel = sortie OBS) --- */
 	eff = filter->effect[PASS_COMPOSITE];
 	if (eff) {
-		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "sourceTex"), src);
+		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "sourceTex"), filter->source_tex);
 		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "outlineTex"), gs_render_target_get_texture(filter->rt_outline));
 		gs_effect_set_vec4(gs_effect_get_param_by_name(eff, "contourColor"),
 			(float)((filter->contour_color >> 16) & 0xFF) / 255.0f,
@@ -325,20 +317,22 @@ static const char *filter_get_name(void *unused)
 	return "Valorant Outline Smooth";
 }
 
-static struct obs_filter_info filter_info = {
+static struct obs_source_info filter_info = {
 	.id = "obs_outline_smooth",
+	.type = OBS_SOURCE_TYPE_FILTER,
+	.output_flags = OBS_SOURCE_VIDEO,
 	.get_name = filter_get_name,
 	.create = filter_create,
 	.destroy = filter_destroy,
 	.update = filter_update,
-	.render = filter_render,
+	.video_render = filter_render,
 	.get_properties = filter_properties,
 	.get_defaults = filter_defaults,
 };
 
 bool obs_module_load(void)
 {
-	obs_register_filter(&filter_info);
+	obs_register_source(&filter_info);
 	blog(LOG_INFO, "[outline-smooth] v10 charge");
 	return true;
 }
