@@ -6,15 +6,15 @@
 
 #include <obs-module.h>
 #include <obs.h>
-#include <gfx/gs-effect.h>
-#include <gfx/gs-texture.h>
-#include <gfx/gs-rendertarget.h>
-#include <gfx/gs-matrix.h>
-#include <gfx/gs-shader.h>
-#include <gfx/gs-stateblock.h>
-#include <gfx/gs-material.h>
-#include <gfx/gs-epass.h>
-#include <gfx/gs-epipeline.h>
+#include <graphics/gs-effect.h>
+#include <graphics/gs-texture.h>
+#include <graphics/gs-rendertarget.h>
+#include <graphics/gs-matrix.h>
+#include <graphics/gs-shader.h>
+#include <graphics/gs-stateblock.h>
+#include <graphics/gs-material.h>
+#include <graphics/gs-epass.h>
+#include <graphics/gs-epipeline.h>
 #include <math.h>
 #include <string.h>
 
