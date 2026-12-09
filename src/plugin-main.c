@@ -1,149 +1,324 @@
+/*
+ * obs-valorant-outline-smooth
+ * OBS Studio video filter : outline propre, continu, epaisseur uniforme
+ * uniquement sur la sortie stream/enregistrement (pas d'impact sur le jeu).
+ */
+
+#include <obs-module.h>
 #include <obs.h>
-#include <graphics/graphics.h>
-#include <util/platform.h>
-#include <util/dstr.h>
+#include <gfx/gs-effect.h>
+#include <gfx/gs-texture.h>
+#include <gfx/gs-rendertarget.h>
+#include <gfx/gs-matrix.h>
+#include <gfx/gs-shader.h>
+#include <gfx/gs-stateblock.h>
+#include <gfx/gs-material.h>
+#include <gfx/gs-epass.h>
+#include <gfx/gs-epipeline.h>
 #include <math.h>
+#include <string.h>
 
-struct outline_data {
-    obs_source_t *source;
-    obs_weak_source_t *weak_source;
-    
-    float target_r, target_g, target_b;
-    float tolerance;
-    float confidence;
-    float link_dist;
-    float thickness;
-    float smoothness;
-    bool mask_mode;
+#define MODULE_NAME "obs-outline-smooth"
+#define MODULE_DESC "Valorant Outline Smooth - filtre contour continu pour OBS"
+
+#define PASS_DETECT   0
+#define PASS_CLOSE    1
+#define PASS_OUTLINE  2
+#define PASS_COMPOSITE 3
+#define NUM_PASSES    4
+
+struct outline_filter {
+	obs_source_t *source;
+	gs_effect_t *effect[NUM_PASSES];
+	gs_render_target_t *rt_mask;
+	gs_render_target_t *rt_closed;
+	gs_render_target_t *rt_outline;
+	gs_texture_t *source_tex;
+	uint32_t contour_color;
+	float    tolerance;
+	float    confidence;
+	float    link_distance;
+	float    link_strength;
+	float    thickness;
+	float    smoothing;
+	bool     show_mask;
+};
+static const char *vertex_shader =
+"cbuffer PerFrame : register(b0) { float4x4 view_proj; }\n"
+"struct VS_IN { float3 pos : POSITION; float2 tex : TEXCOORD0; };\n"
+"struct VS_OUT { float4 pos : SV_POSITION; float2 tex : TEXCOORD0; };\n"
+"VS_OUT main(VS_IN input) {\n"
+"    VS_OUT output;\n"
+"    output.pos = mul(float4(input.pos, 1.0f), view_proj);\n"
+"    output.tex = input.tex;\n"
+"    return output;\n"
+"}\n";
+
+static const char *pixel_shader_detect =
+"Texture2D sourceTex : register(t0); SamplerState sourceSampler : register(s0);\n"
+"cbuffer Params : register(b1) { float4 contourColor; float tolerance; float confidence; float pad; }\n"
+"struct PS_OUT { float4 color : SV_Target; };\n"
+"float color_dist(float4 a, float4 b) { float dr=a.r-b.r; float dg=a.g-b.g; float db=a.b-b.b; return sqrt(dr*dr+dg*dg+db*db); }\n"
+"PS_OUT main(float2 tex : TEXCOORD0) : SV_Target {\n"
+"    float4 center = sourceTex.Sample(sourceSampler, tex);\n"
+"    float d = color_dist(center, contourColor);\n"
+"    bool color_match = (d <= tolerance);\n"
+"    float matches = 0.0f;\n"
+"    float offsets[8][2] = {{-1,0},{1,0},{0,-1},{0,1},{-1,-1},{1,-1},{-1,1},{1,1}};\n"
+"    for (int i = 0; i < 8; i++) {\n"
+"        float4 p = sourceTex.Sample(sourceSampler, tex + float2(offsets[i][0], offsets[i][1]));\n"
+"        if (color_dist(p, contourColor) <= tolerance) matches += 1.0f;\n"
+"    }\n"
+"    bool is_thin = (matches <= (6.0f * confidence));\n"
+"    PS_OUT out;\n"
+"    if (color_match && is_thin)\n"
+"        out.color = float4(1.0, 1.0, 1.0, 1.0);\n"
+"    else\n"
+"        out.color = center;\n"
+"    return out;\n"
+"}\n";
+
+
+static const char *pixel_shader_close =
+"Texture2D maskTex : register(t0); SamplerState maskSampler : register(s0);\n"
+"cbuffer Params : register(b1) { float link_distance; float link_strength; float pad1; float pad2; }\n"
+"struct PS_OUT { float4 color : SV_Target; };\n"
+"PS_OUT main(float2 tex : TEXCOORD0) : SV_Target {\n"
+"    float4 center = maskTex.Sample(maskSampler, tex);\n"
+"    float val = center.r;\n"
+"    float offsets[8][2] = {{-1,0},{1,0},{0,-1},{0,1},{-1,-1},{1,-1},{-1,1},{1,1}};\n"
+"    float link = 0.0f;\n"
+"    for (int i = 0; i < 4; i++) {\n"
+"        float2 dir = float2(offsets[i][0], offsets[i][1]);\n"
+"        float4 a = maskTex.Sample(maskSampler, tex + dir * link_distance);\n"
+"        float4 b = maskTex.Sample(maskSampler, tex - dir * link_distance);\n"
+"        if (a.r > 0.5f && b.r > 0.5f) link = max(link, link_strength);\n"
+"    }\n"
+"    PS_OUT out;\n"
+"    out.color = float4(max(val, link), max(val, link), max(val, link), 1.0);\n"
+"    return out;\n"
+"}\n";
+
+static const char *pixel_shader_outline =
+"Texture2D maskTex : register(t0); SamplerState maskSampler : register(s0);\n"
+"cbuffer Params : register(b1) { float thickness; float smoothing; float pad1; float pad2; }\n"
+"struct PS_OUT { float4 color : SV_Target; };\n"
+"PS_OUT main(float2 tex : TEXCOORD0) : SV_Target {\n"
+"    float4 center = maskTex.Sample(maskSampler, tex);\n"
+"    float val = center.r;\n"
+"    float min_edge = 1.0;\n"
+"    float offsets[8][2] = {{-1,0},{1,0},{0,-1},{0,1},{-1,-1},{1,-1},{-1,1},{1,1}};\n"
+"    for (int i = 0; i < 8; i++) {\n"
+"        float4 p = maskTex.Sample(maskSampler, tex + float2(offsets[i][0], offsets[i][1]));\n"
+"        min_edge = min(min_edge, p.r);\n"
+"    }\n"
+"    float edge = val * (1.0f - min_edge);\n"
+"    edge = smoothstep(0.0f, smoothing, edge);\n"
+"    float outline = smoothstep(0.5f - thickness * 0.1f, 0.5f + thickness * 0.1f, val);\n"
+"    outline = outline * edge;\n"
+"    PS_OUT out;\n"
+"    out.color = float4(outline, outline, outline, 1.0);\n"
+"    return out;\n"
+"}\n";
+
+static const char *pixel_shader_composite =
+"Texture2D sourceTex : register(t0); Texture2D outlineTex : register(t1);\n"
+"SamplerState sourceSampler : register(s0); SamplerState outlineSampler : register(s1);\n"
+"cbuffer Params : register(b1) { float4 contourColor; float thickness; float pad1; float pad2; }\n"
+"struct PS_OUT { float4 color : SV_Target; };\n"
+"PS_OUT main(float2 tex : TEXCOORD0) : SV_Target {\n"
+"    float4 src = sourceTex.Sample(sourceSampler, tex);\n"
+"    float4 otl = outlineTex.Sample(outlineSampler, tex);\n"
+"    PS_OUT out;\n"
+"    if (otl.r > 0.01f) {\n"
+"        out.color.rgb = lerp(src.rgb, contourColor.rgb, otl.r);\n"
+"        out.color.a = src.a;\n"
+"    } else {\n"
+"        out.color = src;\n"
+"    }\n"
+"    return out;\n"
+"}\n";
+
+static const char *effect_names[NUM_PASSES] = {
+	"detect", "close", "outline", "composite"
 };
 
-static const char *outline_name = "Valorant Outline Smooth";
-
-static void outline_update(void *data, obs_data_t *settings)
-{
-    struct outline_data *filter = data;
-    filter->target_r = (float)obs_data_get_double(settings, "target_r");
-    filter->target_g = (float)obs_data_get_double(settings, "target_g");
-    filter->target_b = (float)obs_data_get_double(settings, "target_b");
-    filter->tolerance = (float)obs_data_get_double(settings, "tolerance");
-    filter->confidence = (float)obs_data_get_double(settings, "confidence");
-    filter->link_dist = (float)obs_data_get_double(settings, "link_dist");
-    filter->thickness = (float)obs_data_get_double(settings, "thickness");
-    filter->smoothness = (float)obs_data_get_double(settings, "smoothness");
-    filter->mask_mode = obs_data_get_bool(settings, "mask_mode");
-}
-
-static obs_properties_t *outline_properties(void *data)
-{
-    obs_properties_t *ppts = obs_properties_create();
-    struct outline_data *filter = (struct outline_data *)data;
-    
-    obs_properties_add_color(ppts, "target_rgb", "Couleur de contour ennemi");
-    
-    obs_properties_add_float_slider(ppts, "tolerance", "Tolérance", 0.01f, 0.8f, 0.01f);
-    obs_properties_add_float_slider(ppts, "confidence", "Confiance (rejet smokes)", 0.1f, 1.0f, 0.01f);
-    obs_properties_add_float_slider(ppts, "link_dist", "Distance liaison trous", 1.0f, 24.0f, 1.0f);
-    obs_properties_add_float_slider(ppts, "thickness", "Épaisseur finale", 0.0f, 1.0f, 0.01f);
-    obs_properties_add_float_slider(ppts, "smoothness", "Lissage forme", 0.0f, 1.0f, 0.01f);
-    obs_properties_add_bool(ppts, "mask_mode", "Afficher le masque (debug)");
-    
-    return ppts;
-}
-
-static void *outline_create(obs_data_t *settings, obs_source_t *source)
-{
-    struct outline_data *filter = bzalloc(sizeof(struct outline_data));
-    filter->source = source;
-    outline_update(filter, settings);
-    return filter;
-}
-
-static void outline_destroy(void *data)
-{
-    struct outline_data *filter = data;
-    if (filter) bfree(filter);
-}
-
-static void outline_video_tick(void *data, float seconds)
-{
-    UNUSED_PARAMETER(seconds);
-    struct outline_data *filter = data;
-    filter->weak_source = obs_source_get_weak_source(filter->source);
-}
-
-static void outline_video_render(void *data, gs_effect_t *effect)
-{
-    struct outline_data *filter = data;
-    if (!filter || !effect) return;
-
-    // Matrice projection standard OBS
-    const struct obs_video_info *ovi = obs_get_video_info();
-    gs_viewport_t viewport;
-    gs_get_viewport(&viewport);
-    gs_set_viewport(0, 0, ovi->base_width, ovi->base_height);
-
-    // Effet chargé depuis shader.hlsl
-    static gs_eproxy_t *proxy = NULL;
-    static gs_effect_t *eff = NULL;
-    if (!eff) {
-        eff = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-        proxy = gs_effect_addref(gs_effect_get_proxy(effect));
-    } else {
-        effect = eff;
-    }
-
-    uint32_t width = ovi->base_width;
-    uint32_t height = ovi->base_height;
-
-    // --- PASS UNIQUE STABLE ---
-    gs_blend_state_push();
-    gs_enable_blending(false);
-    gs_reset_blend_state_custom_weights(nullptr, nullptr, nullptr, 1, 1, 1, 1, 1);
-
-    // Application EXPLICITE de TOUS les paramètres AVANT chaque draw (corrigé bug D3D11)
-    gs_effect_set_texvar(effect, "mainTex", obs_source_get_texture(filter->source));
-    gs_effect_set_vec3(effect, "targetColor", (const vec3*)(&(float[3]){filter->target_r, filter->target_g, filter->target_b}));
-    gs_effect_set_float(effect, "tolerance", filter->tolerance);
-    gs_effect_set_float(effect, "confidence", filter->confidence);
-    gs_effect_set_float(effect, "linkDist", filter->link_dist);
-    gs_effect_set_float(effect, "thickness", filter->thickness);
-    gs_effect_set_float(effect, "smoothness", filter->smoothness);
-    gs_effect_set_int(effect, "maskMode", filter->mask_mode ? 1 : 0);
-
-    while (gs_effect_loop(effect, "DrawOutline")) {
-        gs_draw_sprite(obs_source_get_texture(filter->source), 0, width, height);
-    }
-
-    gs_blend_state_pop();
-    gs_set_viewport(viewport.x, viewport.y, viewport.w, viewport.h);
-}
-
-static const char *outline_getname(void *unused)
-{
-    UNUSED_PARAMETER(unused);
-    return outline_name;
-}
-
-void obs_module_load(void)
-{
-    info("Outline Filter V10 loaded");
-}
-
-struct obs_source_info outline_filter = {
-    .id = "outline_smooth_filter",
-    .type = OBS_SOURCE_TYPE_FILTER,
-    .output_flags = OBS_SOURCE_VIDEO,
-    .get_name = outline_getname,
-    .create = outline_create,
-    .destroy = outline_destroy,
-    .update = outline_update,
-    .video_tick = outline_video_tick,
-    .video_render = outline_video_render,
-    .get_defaults = outline_update,
-    .get_properties = outline_properties,
+static const char *pixel_shaders[NUM_PASSES] = {
+	pixel_shader_detect,
+	pixel_shader_close,
+	pixel_shader_outline,
+	pixel_shader_composite
 };
 
-OBSDLL_EXPORT void obs_module_set_core_version(uint32_t ver)
+static obs_properties_t *filter_properties(obs_properties_t *props, void *data)
 {
-    UNUSED_PARAMETER(ver);
+	obs_properties_t *p = obs_properties_create();
+	obs_properties_add_color(p, "contour_color", "Couleur du contour");
+	obs_properties_add_float_slider(p, "tolerance", "Tolerance detection", 0.0f, 255.0f, 1.0f);
+	obs_properties_add_float_slider(p, "confidence", "Confiance (rejette smokes)", 0.0f, 1.0f, 0.05f);
+	obs_properties_add_float_slider(p, "link_distance", "Distance liaison", 0.0f, 30.0f, 0.5f);
+	obs_properties_add_float_slider(p, "link_strength", "Force liaison", 0.0f, 1.0f, 0.05f);
+	obs_properties_add_float_slider(p, "thickness", "Epaisseur", 0.0f, 5.0f, 0.1f);
+	obs_properties_add_float_slider(p, "smoothing", "Lissage", 0.0f, 1.0f, 0.05f);
+	obs_properties_add_bool(p, "show_mask", "Afficher le masque (N&B)");
+	return p;
+}
+
+static void filter_defaults(obs_data_t *settings)
+{
+	obs_data_set_default_double(settings, "contour_color", 0xFF00FF);
+	obs_data_set_default_double(settings, "tolerance", 40.0);
+	obs_data_set_default_double(settings, "confidence", 0.60);
+	obs_data_set_default_double(settings, "link_distance", 10.0);
+	obs_data_set_default_double(settings, "link_strength", 0.75);
+	obs_data_set_default_double(settings, "thickness", 0.35);
+	obs_data_set_default_double(settings, "smoothing", 0.5);
+	obs_data_set_default_bool(settings, "show_mask", false);
+}
+
+static void *filter_create(obs_data_t *settings, obs_source_t *source)
+{
+	struct outline_filter *filter = bzalloc(sizeof(struct outline_filter));
+	filter->source = source;
+	filter_update(filter, settings);
+	return filter;
+}
+
+static void filter_destroy(void *data)
+{
+	struct outline_filter *filter = data;
+	if (!filter) return;
+	for (int i = 0; i < NUM_PASSES; i++) {
+		if (filter->effect[i]) gs_effect_destroy(filter->effect[i]);
+	}
+	if (filter->rt_mask) gs_render_target_destroy(filter->rt_mask);
+	if (filter->rt_closed) gs_render_target_destroy(filter->rt_closed);
+	if (filter->rt_outline) gs_render_target_destroy(filter->rt_outline);
+	bfree(filter);
+}
+
+static void filter_update(void *data, obs_data_t *settings)
+{
+	struct outline_filter *filter = data;
+	if (!filter) return;
+	filter->contour_color = (uint32_t)obs_data_get_double(settings, "contour_color");
+	filter->tolerance = (float)obs_data_get_double(settings, "tolerance");
+	filter->confidence = (float)obs_data_get_double(settings, "confidence");
+	filter->link_distance = (float)obs_data_get_double(settings, "link_distance");
+	filter->link_strength = (float)obs_data_get_double(settings, "link_strength");
+	filter->thickness = (float)obs_data_get_double(settings, "thickness");
+	filter->smoothing = (float)obs_data_get_double(settings, "smoothing");
+	filter->show_mask = obs_data_get_bool(settings, "show_mask");
+	for (int i = 0; i < NUM_PASSES; i++) {
+		if (filter->effect[i]) gs_effect_destroy(filter->effect[i]);
+		filter->effect[i] = NULL;
+	}
+	for (int i = 0; i < NUM_PASSES; i++) {
+		char name[32];
+		snprintf(name, sizeof(name), "outline_pass_%d", i);
+		gs_effect_t *eff = gs_effect_create(vertex_shader, pixel_shaders[i], name);
+		if (!eff) blog(LOG_WARNING, "[outline-smooth] echec creation effet %d", i);
+		filter->effect[i] = eff;
+	}
+	if (filter->rt_mask) gs_render_target_destroy(filter->rt_mask);
+	if (filter->rt_closed) gs_render_target_destroy(filter->rt_closed);
+	if (filter->rt_outline) gs_render_target_destroy(filter->rt_outline);
+	uint32_t w = obs_source_get_base_width(source);
+	uint32_t h = obs_source_get_base_height(source);
+	if (w == 0 || h == 0) { w = 1920; h = 1080; }
+	filter->rt_mask = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
+	filter->rt_closed = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
+	filter->rt_outline = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
+}
+
+static void filter_render(void *data, uint32_t effect_flags, gs_epass_t *pass)
+{
+	struct outline_filter *filter = data;
+	if (!filter) return;
+
+	gs_texture_t *src = obs_filter_get_source_texture(obs_filter_get_source(filter->source));
+	if (!src) return;
+
+	uint32_t w = gs_texture_get_width(src);
+	uint32_t h = gs_texture_get_height(src);
+
+	if (filter->rt_mask && (gs_render_target_get_width(filter->rt_mask) != w ||
+		gs_render_target_get_height(filter->rt_mask) != h)) {
+		gs_render_target_destroy(filter->rt_mask);
+		gs_render_target_destroy(filter->rt_closed);
+		gs_render_target_destroy(filter->rt_outline);
+		filter->rt_mask = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
+		filter->rt_closed = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
+		filter->rt_outline = gs_render_target_create(w, h, GS_RGBA, GS_ZS_NONE);
+	}
+
+	gs_effect_t *eff = filter->effect[PASS_DETECT];
+	if (eff) {
+		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "sourceTex"), src);
+		gs_effect_set_vec4(gs_effect_get_param_by_name(eff, "contourColor"),
+			(float)((filter->contour_color >> 16) & 0xFF) / 255.0f,
+			(float)((filter->contour_color >> 8) & 0xFF) / 255.0f,
+			(float)(filter->contour_color & 0xFF) / 255.0f, 1.0f);
+		gs_effect_set_float(gs_effect_get_param_by_name(eff, "tolerance"), filter->tolerance);
+		gs_effect_set_float(gs_effect_get_param_by_name(eff, "confidence"), filter->confidence);
+		gs_render_target_set(filter->rt_mask);
+		gs_effect_draw(eff, 0, 0, w, h);
+		gs_render_target_set(NULL);
+	}
+
+	eff = filter->effect[PASS_CLOSE];
+	if (eff) {
+		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "maskTex"), gs_render_target_get_texture(filter->rt_mask));
+		gs_effect_set_float(gs_effect_get_param_by_name(eff, "link_distance"), filter->link_distance);
+		gs_effect_set_float(gs_effect_get_param_by_name(eff, "link_strength"), filter->link_strength);
+		gs_render_target_set(filter->rt_closed);
+		gs_effect_draw(eff, 0, 0, w, h);
+		gs_render_target_set(NULL);
+	}
+
+	eff = filter->effect[PASS_OUTLINE];
+	if (eff) {
+		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "maskTex"), gs_render_target_get_texture(filter->rt_closed));
+		gs_effect_set_float(gs_effect_get_param_by_name(eff, "thickness"), filter->thickness);
+		gs_effect_set_float(gs_effect_get_param_by_name(eff, "smoothing"), filter->smoothing);
+		gs_render_target_set(filter->rt_outline);
+		gs_effect_draw(eff, 0, 0, w, h);
+		gs_render_target_set(NULL);
+	}
+
+	eff = filter->effect[PASS_COMPOSITE];
+	if (eff) {
+		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "sourceTex"), src);
+		gs_effect_set_texture(gs_effect_get_param_by_name(eff, "outlineTex"), gs_render_target_get_texture(filter->rt_outline));
+		gs_effect_set_vec4(gs_effect_get_param_by_name(eff, "contourColor"),
+			(float)((filter->contour_color >> 16) & 0xFF) / 255.0f,
+			(float)((filter->contour_color >> 8) & 0xFF) / 255.0f,
+			(float)(filter->contour_color & 0xFF) / 255.0f, 1.0f);
+		gs_effect_set_float(gs_effect_get_param_by_name(eff, "thickness"), filter->thickness);
+		gs_effect_draw(eff, 0, 0, w, h);
+	}
+}
+
+static const char *filter_get_name(void *unused)
+{
+	UNUSED_PARAMETER(unused);
+	return "Valorant Outline Smooth";
+}
+
+static struct obs_filter_info filter_info = {
+	.id = "obs_outline_smooth",
+	.get_name = filter_get_name,
+	.create = filter_create,
+	.destroy = filter_destroy,
+	.update = filter_update,
+	.render = filter_render,
+	.get_properties = filter_properties,
+	.get_defaults = filter_defaults,
+};
+
+bool obs_module_load(void)
+{
+	obs_register_filter(&filter_info);
+	blog(LOG_INFO, "[outline-smooth] v10 charge");
+	return true;
 }
