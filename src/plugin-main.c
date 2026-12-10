@@ -46,6 +46,7 @@ static const char *EFFECT_SRC =
 	"uniform float half_w;\n"
 	"uniform float soft;\n"
 	"uniform float strength;\n"
+	"uniform float continuity;\n"
 	"uniform float nms;\n"
 	"uniform float debug;\n"
 	"\n"
@@ -254,9 +255,11 @@ static const char *EFFECT_SRC =
 	"\t\tbest = max(best, peak);\n"
 	"\t}\n"
 	"\tfloat floor_gate = smoothstep(0.08, 0.20, b);\n"
-	"\tfloat continuity_gate = lerp(1.0, smoothstep(0.10, 0.34, b), continuity);\n"
-	"\tfloat r = max(best, smoothstep(0.18, 0.42, b) * 0.32 * continuity);\n"
+	"\tfloat continuity_gate = lerp(1.0, smoothstep(q0 * 0.45, q0 + 0.10, b), continuity);\n"
+	"\tfloat r = max(best, smoothstep(q0 * 0.55, q0 + 0.10, b) * 0.32 * continuity);\n"
 	"\tr *= floor_gate * continuity_gate;\n"
+	"\tfloat edge_gate = saturate(1.0 - smoothstep(0.35, 0.85, max(bp, bn)));\n"
+	"\tr *= lerp(1.0, edge_gate, nms);\n"
 	"\treturn r.xxxx;\n"
 	"}\n"
 	"\n"
@@ -307,7 +310,7 @@ struct outline_filter {
 	gs_eparam_t *p_target, *p_out;
 	gs_eparam_t *p_tol, *p_sat, *p_lum, *p_fill_lo, *p_gap_step, *p_bridge;
 	gs_eparam_t *p_gain, *p_rho, *p_q0, *p_cut, *p_half_w, *p_soft;
-	gs_eparam_t *p_strength, *p_nms, *p_debug;
+	gs_eparam_t *p_strength, *p_continuity, *p_nms, *p_debug;
 
 	struct vec4 target_color;
 	struct vec4 out_color;
@@ -395,6 +398,7 @@ static void *of_create(obs_data_t *settings, obs_source_t *source)
 		f->p_half_w = P("half_w");
 		f->p_soft = P("soft");
 		f->p_strength = P("strength");
+		f->p_continuity = P("continuity");
 		f->p_nms = P("nms");
 		f->p_debug = P("debug");
 #undef P
@@ -499,6 +503,7 @@ static void apply_params(struct outline_filter *f, const struct vec2 *texel,
 	gs_effect_set_float(f->p_half_w, f->half_w);
 	gs_effect_set_float(f->p_soft, f->soft);
 	gs_effect_set_float(f->p_strength, f->strength);
+	gs_effect_set_float(f->p_continuity, f->continuity);
 	gs_effect_set_float(f->p_nms, f->nms);
 	gs_effect_set_float(f->p_debug, f->debug ? 1.0f : 0.0f);
 }
