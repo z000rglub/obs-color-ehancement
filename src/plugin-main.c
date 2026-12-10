@@ -231,6 +231,8 @@ static float clampf(float value, float lo, float hi)
 static void of_update(void *data, obs_data_t *settings)
 {
 	struct outline_filter *f = data;
+	if (!f || !settings)
+		return;
 
 	vec4_from_rgba(&f->target_color,
 		(uint32_t)obs_data_get_int(settings, "color") | 0xFF000000u);
@@ -352,8 +354,20 @@ static obs_properties_t *of_properties(void *data)
 	return p;
 }
 
+static bool params_ready(const struct outline_filter *f)
+{
+	return f && f->effect && f->p_target && f->p_out && f->p_texel &&
+	       f->p_tolerance && f->p_sat_min && f->p_lum_min && f->p_trust &&
+	       f->p_gap && f->p_bridge && f->p_sigma && f->p_continuity &&
+	       f->p_finesse && f->p_extra && f->p_soft && f->p_strength &&
+	       f->p_nms && f->p_debug;
+}
+
 static void apply_params(struct outline_filter *f, uint32_t width, uint32_t height)
 {
+	if (!params_ready(f))
+		return;
+
 	struct vec2 texel;
 	vec2_set(&texel, 1.0f / (float)width, 1.0f / (float)height);
 
@@ -381,7 +395,8 @@ static void of_render(void *data, gs_effect_t *unused)
 	(void)unused;
 	struct outline_filter *f = data;
 	if (!f || !f->effect) {
-		obs_source_skip_video_filter(f->source);
+		if (f)
+			obs_source_skip_video_filter(f->source);
 		return;
 	}
 
@@ -401,6 +416,11 @@ static void of_render(void *data, gs_effect_t *unused)
 	if (!obs_source_process_filter_begin(f->source, GS_RGBA, OBS_NO_DIRECT_RENDERING))
 		return;
 
+	if (!params_ready(f)) {
+		blog(LOG_ERROR, "[outline-smooth] V12 parameter lookup failed; shader is not usable");
+		obs_source_skip_video_filter(f->source);
+		return;
+	}
 	apply_params(f, width, height);
 	obs_source_process_filter_tech_end(f->source, f->effect, width, height, "Draw");
 }
