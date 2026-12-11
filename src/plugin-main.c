@@ -350,14 +350,30 @@ static bool encode_jpeg_wic(const uint8_t *rgba, int width, int height,
 	if (FAILED(frame->lpVtbl->SetSize(frame, (UINT)width, (UINT)height)))
 		goto cleanup;
 
-	WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppRGBA;
+	WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
 	if (FAILED(frame->lpVtbl->SetPixelFormat(frame, &fmt)))
 		goto cleanup;
 
-	UINT stride = (UINT)width * 4;
-	if (FAILED(frame->lpVtbl->WritePixels(frame, (UINT)height, stride,
-					      stride * (UINT)height,
-					      (BYTE *)rgba)))
+	UINT stride = (UINT)width * 3;
+	size_t bgr_size = (size_t)stride * (size_t)height;
+	uint8_t *bgr = malloc(bgr_size);
+	if (!bgr)
+		goto cleanup;
+
+	for (int y = 0; y < height; y++) {
+		const uint8_t *src = rgba + (size_t)y * (size_t)width * 4;
+		uint8_t *dst = bgr + (size_t)y * (size_t)stride;
+		for (int x = 0; x < width; x++) {
+			dst[x * 3 + 0] = src[x * 4 + 2]; /* B */
+			dst[x * 3 + 1] = src[x * 4 + 1]; /* G */
+			dst[x * 3 + 2] = src[x * 4 + 0]; /* R */
+		}
+	}
+
+	HRESULT hr_write = frame->lpVtbl->WritePixels(
+		frame, (UINT)height, stride, (UINT)bgr_size, (BYTE *)bgr);
+	free(bgr);
+	if (FAILED(hr_write))
 		goto cleanup;
 
 	if (FAILED(frame->lpVtbl->Commit(frame)))
