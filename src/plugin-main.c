@@ -1,7 +1,7 @@
 /*
  * Reconstructed OBS Studio Plugin: obs-color-filter.dll
  * Filter ID: "color_enhancement_filter"
- * Display Name: "Ultra-low Latency Color zOrg"
+ * Display Name: "Ultra-low Latency Color Enhancement"
  *
  * Reconstructed from x86_64 PE binary (Ghidra 12.2 / REA) + OBS Studio SDK.
  * Includes:
@@ -28,7 +28,11 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <wincodec.h>
+#include <objbase.h>
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -296,11 +300,112 @@ static void send_udp_frame(struct color_enhancement_filter_data *filter,
 	}
 }
 
+#ifdef _WIN32
+static bool encode_jpeg_wic(const uint8_t *rgba, int width, int height,
+			    int quality, uint8_t **out_buf, size_t *out_size)
+{
+	IWICImagingFactory *factory = NULL;
+	IStream *stream = NULL;
+	IWICBitmapEncoder *encoder = NULL;
+	IWICBitmapFrameEncode *frame = NULL;
+	IPropertyBag2 *props = NULL;
+	bool ok = false;
+
+	if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL,
+				  CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
+				  (void **)&factory)))
+		return false;
+
+	if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stream)))
+		goto cleanup;
+
+	if (FAILED(factory->lpVtbl->CreateEncoder(
+		    factory, &GUID_ContainerFormatJpeg, NULL, &encoder)))
+		goto cleanup;
+
+	if (FAILED(encoder->lpVtbl->Initialize(encoder, stream,
+					       WICBitmapEncoderNoCache)))
+		goto cleanup;
+
+	if (FAILED(encoder->lpVtbl->CreateNewFrame(encoder, &frame, &props)))
+		goto cleanup;
+
+	if (props) {
+		PROPBAG2 opt = {0};
+		opt.pstrName = L"ImageQuality";
+		VARIANT var;
+		VariantInit(&var);
+		var.vt = VT_R4;
+		var.fltVal = (float)quality / 100.0f;
+		if (var.fltVal < 0.01f)
+			var.fltVal = 0.01f;
+		if (var.fltVal > 1.0f)
+			var.fltVal = 1.0f;
+		props->lpVtbl->Write(props, 1, &opt, &var);
+	}
+
+	if (FAILED(frame->lpVtbl->Initialize(frame, props)))
+		goto cleanup;
+
+	if (FAILED(frame->lpVtbl->SetSize(frame, (UINT)width, (UINT)height)))
+		goto cleanup;
+
+	WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppRGBA;
+	if (FAILED(frame->lpVtbl->SetPixelFormat(frame, &fmt)))
+		goto cleanup;
+
+	UINT stride = (UINT)width * 4;
+	if (FAILED(frame->lpVtbl->WritePixels(frame, (UINT)height, stride,
+					      stride * (UINT)height,
+					      (BYTE *)rgba)))
+		goto cleanup;
+
+	if (FAILED(frame->lpVtbl->Commit(frame)))
+		goto cleanup;
+
+	if (FAILED(encoder->lpVtbl->Commit(encoder)))
+		goto cleanup;
+
+	HGLOBAL hmem = NULL;
+	if (SUCCEEDED(GetHGlobalFromStream(stream, &hmem)) && hmem) {
+		SIZE_T sz = GlobalSize(hmem);
+		void *ptr = GlobalLock(hmem);
+		if (ptr && sz > 0) {
+			*out_buf = malloc(sz);
+			if (*out_buf) {
+				memcpy(*out_buf, ptr, sz);
+				*out_size = (size_t)sz;
+				ok = true;
+			}
+		}
+		if (ptr)
+			GlobalUnlock(hmem);
+	}
+
+cleanup:
+	if (props)
+		props->lpVtbl->Release(props);
+	if (frame)
+		frame->lpVtbl->Release(frame);
+	if (encoder)
+		encoder->lpVtbl->Release(encoder);
+	if (stream)
+		stream->lpVtbl->Release(stream);
+	if (factory)
+		factory->lpVtbl->Release(factory);
+	return ok;
+}
+#endif
+
 static void *network_sender_thread(void *arg)
 {
 	struct color_enhancement_filter_data *filter = arg;
 	uint8_t *local_buf = NULL;
 	size_t local_cap = 0;
+
+#ifdef _WIN32
+	CoInitializeEx(NULL, COINIT_MULTITHREADED);
+#endif
 
 	while (true) {
 		pthread_mutex_lock(&filter->frame_mutex);
@@ -333,7 +438,16 @@ static void *network_sender_thread(void *arg)
 		filter->has_new_frame = false;
 		pthread_mutex_unlock(&filter->frame_mutex);
 
-#ifdef USE_STB_IMAGE_WRITE
+#ifdef _WIN32
+		uint8_t *jpeg_buf = NULL;
+		size_t jpeg_size = 0;
+		if (encode_jpeg_wic(local_buf, w, h, quality, &jpeg_buf,
+				    &jpeg_size) &&
+		    jpeg_size > 0) {
+			send_udp_frame(filter, jpeg_buf, jpeg_size, frame_id);
+			free(jpeg_buf);
+		}
+#elif defined(USE_STB_IMAGE_WRITE)
 		struct jpeg_mem_ctx jpeg = {0};
 		if (stbi_write_jpg_to_func(jpeg_write_cb, &jpeg, w, h, 4,
 					   local_buf, quality) &&
@@ -345,12 +459,14 @@ static void *network_sender_thread(void *arg)
 		UNUSED_PARAMETER(w);
 		UNUSED_PARAMETER(h);
 		UNUSED_PARAMETER(quality);
-		/* Fallback: send raw frame if no JPEG encoder is linked */
 		send_udp_frame(filter, local_buf, size, frame_id);
 #endif
 	}
 
 	free(local_buf);
+#ifdef _WIN32
+	CoUninitialize();
+#endif
 	return NULL;
 }
 
@@ -697,13 +813,23 @@ static void set_effect_params(struct color_enhancement_filter_data *filter,
 	struct vec2 uv_scale = {1.0f, 1.0f};
 	struct vec2 uv_offset = {0.0f, 0.0f};
 
+	if (src_w > 0 && src_h > 0 && filter->fov_crop > 0) {
+		float crop_w = (float)filter->fov_crop;
+		float crop_h = (float)filter->fov_crop;
+		if (crop_w < (float)src_w)
+			uv_scale.x = crop_w / (float)src_w;
+		if (crop_h < (float)src_h)
+			uv_scale.y = crop_h / (float)src_h;
+	}
+
 	if (filter->enable_crop_zoom && filter->zoom_level > 1.0f) {
 		float inv_z = 1.0f / filter->zoom_level;
-		uv_scale.x = inv_z;
-		uv_scale.y = inv_z;
-		uv_offset.x = (1.0f - inv_z) * 0.5f;
-		uv_offset.y = (1.0f - inv_z) * 0.5f;
+		uv_scale.x *= inv_z;
+		uv_scale.y *= inv_z;
 	}
+
+	uv_offset.x = (1.0f - uv_scale.x) * 0.5f;
+	uv_offset.y = (1.0f - uv_scale.y) * 0.5f;
 
 	gs_effect_set_vec2(gs_effect_get_param_by_name(filter->effect, "texel_size"),
 			   &texel);
