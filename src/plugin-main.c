@@ -1,804 +1,859 @@
 /*
- * Valorant Outline Smooth v13 - filtre video OBS (GPU)
+ * Reconstructed OBS Studio Plugin: obs-color-filter.dll
+ * Filter ID: "color_enhancement_filter"
+ * Display Name: "Ultra-low Latency Color Enhancement"
  *
- * Basé sur la v12 (detection par teinte + rejet des smokes + liaison alignee
- * + extraction de la ligne centrale pour une epaisseur uniforme), avec ajout
- * d'une passe de stabilisation temporelle (anti-clignotement) sensible au
- * voisinage spatial pour eviter toute trainee lors des mouvements rapides.
+ * Reconstructed from x86_64 PE binary (Ghidra 12.2 / REA) + OBS Studio SDK.
+ * Includes:
+ *   - Full OBS filter lifecycle, properties, defaults, and update logic
+ *   - Embedded OBS GPU shader (.effect) for crop/zoom, target color enhancement,
+ *     shadow rejection, contrast crush, and outline thickening (dilation)
+ *   - GPU-to-CPU staging (gs_texrender + gs_stagesurface) with FPS pacing
+ *   - Ultra-low-latency UDP sender thread (latest-frame-wins, MTU-safe chunking)
  *
- * IMPORTANT : libobs EFFACE tous les parametres du shader a la fin de chaque
- * passe. apply_params() les re-applique avant CHAQUE passe.
+ * Optional: Define USE_STB_IMAGE_WRITE and place stb_image_write.h in the
+ * include path to enable built-in JPEG encoding.
  */
+
 #include <obs-module.h>
-#include <graphics/vec4.h>
-#include <graphics/vec2.h>
-#include <math.h>
+#include <graphics/graphics.h>
+#include <util/platform.h>
+#include <util/threading.h>
+
+#ifdef USE_STB_IMAGE_WRITE
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+#endif
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <fcntl.h>
+#endif
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 OBS_DECLARE_MODULE()
-OBS_MODULE_AUTHOR("you")
+OBS_MODULE_USE_DEFAULT_LOCALE("obs-color-filter", "en-US")
 
-const char *obs_module_name(void)
-{
-	return "Valorant Outline Smooth";
-}
+#define UDP_MAX_PAYLOAD 1400
 
-const char *obs_module_description(void)
-{
-	return "Contour continu, stable et d'epaisseur uniforme des personnages (sortie stream uniquement)";
-}
-
-static const char *EFFECT_SRC =
+/*
+ * Embedded OBS Effect Shader
+ * Implements:
+ *   1. Center FOV crop & zoom
+ *   2. Optional 3x3 dilation (outline thickening)
+ *   3. Shadow rejection & contrast crush
+ *   4. Target color enhancement (Yellow, Purple, Red) + background reduction
+ */
+static const char *COLOR_ENHANCE_EFFECT_SRC =
 	"uniform float4x4 ViewProj;\n"
 	"uniform texture2d image;\n"
-	"uniform texture2d mask_tex;\n"
-	"uniform float2 texel;\n"
-	"uniform float2 texel_full;\n"
-	"uniform float2 blur_dir;\n"
-	"uniform float4 target_color;\n"
-	"uniform float4 out_color;\n"
-	"uniform float hue_c0;\n"
-	"uniform float hue_c1;\n"
-	"uniform float sat_min;\n"
-	"uniform float lum_min;\n"
-	"uniform float fill_lo;\n"
-	"uniform float gap_step;\n"
-	"uniform float bridge;\n"
-	"uniform float align_lo;\n"
-	"uniform float align_hi;\n"
-	"uniform float gain;\n"
-	"uniform float rho;\n"
-	"uniform float ridge_eps;\n"
-	"uniform float gate0;\n"
-	"uniform float prune_step;\n"
-	"uniform float dil_p;\n"
-	"uniform float dil_r;\n"
-	"uniform float soft;\n"
-	"uniform float stab;\n"
-	"uniform float prev_valid;\n"
-	"uniform float strength;\n"
-	"uniform float debug;\n"
+	"uniform float2 texel_size;\n"
+	"uniform float2 uv_scale;\n"
+	"uniform float2 uv_offset;\n"
+	"uniform bool enable_color_enhancement;\n"
+	"uniform float enhancement_strength;\n"
+	"uniform bool reduce_bg_colors;\n"
+	"uniform bool adaptive_enhancement;\n"
+	"uniform bool enhance_yellow;\n"
+	"uniform bool enhance_purple;\n"
+	"uniform bool enhance_red;\n"
+	"uniform float shadow_rejection;\n"
+	"uniform float contrast_crush;\n"
+	"uniform bool enable_thickening;\n"
 	"\n"
 	"sampler_state textureSampler {\n"
-	"\tFilter = Linear;\n"
-	"\tAddressU = Clamp;\n"
-	"\tAddressV = Clamp;\n"
+	"    Filter    = Linear;\n"
+	"    AddressU  = Clamp;\n"
+	"    AddressV  = Clamp;\n"
 	"};\n"
 	"\n"
 	"struct VertData {\n"
-	"\tfloat4 pos : POSITION;\n"
-	"\tfloat2 uv : TEXCOORD0;\n"
+	"    float4 pos : POSITION;\n"
+	"    float2 uv  : TEXCOORD0;\n"
 	"};\n"
 	"\n"
 	"VertData VSDefault(VertData v_in)\n"
 	"{\n"
-	"\tVertData o;\n"
-	"\to.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);\n"
-	"\to.uv = v_in.uv;\n"
-	"\treturn o;\n"
+	"    VertData v_out;\n"
+	"    v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);\n"
+	"    v_out.uv  = v_in.uv * uv_scale + uv_offset;\n"
+	"    return v_out;\n"
 	"}\n"
 	"\n"
-	"/* 1 - Detection par TEINTE (angle de couleur) + saturation minimale :\n"
-	" * independante de la luminosite, retrouve les parties sombres ET pales. */\n"
-	"float4 PSDetect(VertData v_in) : TARGET\n"
+	"float3 rgb_to_hsv(float3 c)\n"
 	"{\n"
-	"\tfloat4 o = image.Sample(textureSampler, v_in.uv);\n"
-	"\tfloat3 c = o.rgb;\n"
-	"\tfloat m = (c.r + c.g + c.b) / 3.0;\n"
-	"\tfloat3 d = c - m;\n"
-	"\tfloat dn = length(d) + 0.0001;\n"
-	"\tfloat3 t3 = target_color.rgb;\n"
-	"\tfloat tm = (t3.r + t3.g + t3.b) / 3.0;\n"
-	"\tfloat3 td = t3 - tm;\n"
-	"\tfloat tdn = length(td) + 0.0001;\n"
-	"\tfloat cs = dot(d / dn, td / tdn);\n"
-	"\tfloat mx = max(c.r, max(c.g, c.b));\n"
-	"\tfloat mn = min(c.r, min(c.g, c.b));\n"
-	"\tfloat sat = (mx - mn) / (mx + 0.0001);\n"
-	"\tfloat hue = smoothstep(hue_c0, hue_c1, cs);\n"
-	"\tfloat val = hue * smoothstep(sat_min, sat_min + 0.12, sat) * smoothstep(lum_min, lum_min + 0.18, mx);\n"
-	"\treturn float4(o.rgb, val);\n"
+	"    float4 K = float4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);\n"
+	"    float4 p = lerp(float4(c.bg, K.wz), float4(c.gb, K.xy), step(c.b, c.g));\n"
+	"    float4 q = lerp(float4(p.xyw, c.r), float4(c.r, p.yzx), step(p.x, c.r));\n"
+	"    float d = q.x - min(q.w, q.y);\n"
+	"    float e = 1.0e-10;\n"
+	"    return float3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);\n"
 	"}\n"
 	"\n"
-	"/* 2 - Reduction x2 : moyenne (r) et maximum (g) de 2x2 pixels */\n"
-	"float4 PSPool(VertData v_in) : TARGET\n"
+	"float3 hsv_to_rgb(float3 c)\n"
 	"{\n"
-	"\tfloat2 o = texel_full * 0.5;\n"
-	"\tfloat a0 = image.Sample(textureSampler, v_in.uv + float2(-o.x, -o.y)).a;\n"
-	"\tfloat a1 = image.Sample(textureSampler, v_in.uv + float2(o.x, -o.y)).a;\n"
-	"\tfloat a2 = image.Sample(textureSampler, v_in.uv + float2(-o.x, o.y)).a;\n"
-	"\tfloat a3 = image.Sample(textureSampler, v_in.uv + float2(o.x, o.y)).a;\n"
-	"\tfloat avg = (a0 + a1 + a2 + a3) * 0.25;\n"
-	"\tfloat mxv = max(max(a0, a1), max(a2, a3));\n"
-	"\treturn float4(avg, mxv, 0.0, 0.0);\n"
+	"    float4 K = float4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);\n"
+	"    float3 p = abs(frac(c.xxx + K.xyz) * 6.0 - K.www);\n"
+	"    return c.z * lerp(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);\n"
 	"}\n"
 	"\n"
-	"/* 3 - Zones PLEINES (smokes, bulles) : densite locale elevee */\n"
-	"float4 PSTrust(VertData v_in) : TARGET\n"
+	"float4 PSColorEnhance(VertData v_in) : TARGET\n"
 	"{\n"
-	"\tfloat dens = image.Sample(textureSampler, v_in.uv).r;\n"
-	"\tfloat d68 = 0.0;\n"
-	"\tfor (int k = 0; k < 8; k++) {\n"
-	"\t\tfloat ang = (float)k * 0.78539816;\n"
-	"\t\tfloat2 d = float2(cos(ang), sin(ang)) * texel;\n"
-	"\t\tdens += image.Sample(textureSampler, v_in.uv + d * 2.0).r;\n"
-	"\t\tdens += image.Sample(textureSampler, v_in.uv + d * 4.0).r;\n"
-	"\t\tdens += image.Sample(textureSampler, v_in.uv + d * 6.0).r;\n"
-	"\t\tfloat ang2 = ang + 0.2;\n"
-	"\t\tfloat2 d2 = float2(cos(ang2), sin(ang2)) * texel;\n"
-	"\t\td68 += image.Sample(textureSampler, v_in.uv + d2 * 7.0).r;\n"
-	"\t}\n"
-	"\tdens = max(dens / 25.0, 1.5 * (d68 / 8.0));\n"
-	"\tfloat rej = smoothstep(fill_lo, fill_lo + 0.2, dens);\n"
-	"\treturn float4(rej, 0.0, 0.0, 0.0);\n"
+	"    float4 col = image.Sample(textureSampler, v_in.uv);\n"
+	"    if (enable_thickening) {\n"
+	"        float3 m = col.rgb;\n"
+	"        m = max(m, image.Sample(textureSampler, v_in.uv + float2( texel_size.x, 0.0)).rgb);\n"
+	"        m = max(m, image.Sample(textureSampler, v_in.uv + float2(-texel_size.x, 0.0)).rgb);\n"
+	"        m = max(m, image.Sample(textureSampler, v_in.uv + float2(0.0,  texel_size.y)).rgb);\n"
+	"        m = max(m, image.Sample(textureSampler, v_in.uv + float2(0.0, -texel_size.y)).rgb);\n"
+	"        col.rgb = m;\n"
+	"    }\n"
+	"\n"
+	"    float luma = dot(col.rgb, float3(0.299, 0.587, 0.114));\n"
+	"    if (luma < shadow_rejection) {\n"
+	"        col.rgb *= (luma / max(shadow_rejection, 0.001));\n"
+	"    }\n"
+	"\n"
+	"    if (contrast_crush != 1.0) {\n"
+	"        col.rgb = pow(max(col.rgb, 0.0), contrast_crush);\n"
+	"    }\n"
+	"\n"
+	"    if (enable_color_enhancement) {\n"
+	"        float3 hsv = rgb_to_hsv(col.rgb);\n"
+	"        float h = hsv.x;\n"
+	"        bool is_target = false;\n"
+	"        if (enhance_red && (h < 0.06 || h > 0.92)) is_target = true;\n"
+	"        if (enhance_yellow && (h >= 0.08 && h <= 0.22)) is_target = true;\n"
+	"        if (enhance_purple && (h >= 0.72 && h <= 0.88)) is_target = true;\n"
+	"\n"
+	"        if (is_target) {\n"
+	"            float boost = enhancement_strength;\n"
+	"            if (adaptive_enhancement) {\n"
+	"                boost *= (1.0 - hsv.y * 0.5);\n"
+	"            }\n"
+	"            hsv.y = clamp(hsv.y * boost, 0.0, 1.0);\n"
+	"            hsv.z = clamp(hsv.z * (1.0 + (boost - 1.0) * 0.25), 0.0, 1.0);\n"
+	"        } else if (reduce_bg_colors) {\n"
+	"            hsv.y *= 0.25;\n"
+	"            hsv.z *= 0.6;\n"
+	"        }\n"
+	"        col.rgb = hsv_to_rgb(hsv);\n"
+	"    }\n"
+	"    return col;\n"
 	"}\n"
 	"\n"
-	"/* 4 - Etend la zone rejetee (bord flou des smokes) et applique le rejet */\n"
-	"float4 PSRejDil(VertData v_in) : TARGET\n"
+	"technique Draw\n"
 	"{\n"
-	"\tfloat rej = mask_tex.Sample(textureSampler, v_in.uv).r;\n"
-	"\tfor (int k = 0; k < 8; k++) {\n"
-	"\t\tfloat ang = (float)k * 0.78539816;\n"
-	"\t\tfloat2 d = float2(cos(ang), sin(ang)) * texel;\n"
-	"\t\trej = max(rej, mask_tex.Sample(textureSampler, v_in.uv + d * 3.0).r);\n"
-	"\t\trej = max(rej, mask_tex.Sample(textureSampler, v_in.uv + d * 6.0).r);\n"
-	"\t}\n"
-	"\tfloat mxv = image.Sample(textureSampler, v_in.uv).g;\n"
-	"\tfloat t = mxv * (1.0 - rej);\n"
-	"\treturn float4(t, rej, 0.0, 0.0);\n"
-	"}\n"
-	"\n"
-	"/* 5 - Gradient du trait (pour connaitre son orientation) */\n"
-	"float4 PSGrad(VertData v_in) : TARGET\n"
-	"{\n"
-	"\tfloat t = image.Sample(textureSampler, v_in.uv).r;\n"
-	"\tfloat gx = (image.Sample(textureSampler, v_in.uv + float2(texel.x, 0.0)).r -\n"
-	"\t\t image.Sample(textureSampler, v_in.uv - float2(texel.x, 0.0)).r) * 0.5;\n"
-	"\tfloat gy = (image.Sample(textureSampler, v_in.uv + float2(0.0, texel.y)).r -\n"
-	"\t\t image.Sample(textureSampler, v_in.uv - float2(0.0, texel.y)).r) * 0.5;\n"
-	"\treturn float4(gx * gx, gy * gy, gx * gy, t);\n"
-	"}\n"
-	"\n"
-	"/* 6 - Lissage 3x3 du tenseur d'orientation */\n"
-	"float4 PSJBox(VertData v_in) : TARGET\n"
-	"{\n"
-	"\tfloat3 acc = float3(0.0, 0.0, 0.0);\n"
-	"\tfor (int y = -1; y <= 1; y++) {\n"
-	"\t\tfor (int x = -1; x <= 1; x++) {\n"
-	"\t\t\tfloat2 o = float2((float)x, (float)y) * texel;\n"
-	"\t\t\tacc += image.Sample(textureSampler, v_in.uv + o).rgb;\n"
-	"\t\t}\n"
-	"\t}\n"
-	"\tfloat t = image.Sample(textureSampler, v_in.uv).a;\n"
-	"\treturn float4(acc / 9.0, t);\n"
-	"}\n"
-	"\n"
-	"float align_w(float3 j, float c2a, float s2a)\n"
-	"{\n"
-	"\tfloat tr = j.x + j.y + 0.000001;\n"
-	"\tfloat c2 = -(j.x - j.y) / tr;\n"
-	"\tfloat s2 = -2.0 * j.z / tr;\n"
-	"\tfloat al = 0.5 * (1.0 + c2 * c2a + s2 * s2a);\n"
-	"\treturn smoothstep(align_lo, align_hi, al);\n"
-	"}\n"
-	"\n"
-	"/* 7 - Liaison des interruptions : uniquement entre morceaux ALIGNES\n"
-	" * (dans le prolongement l'un de l'autre), jamais entre deux traits paralleles */\n"
-	"float4 PSBridge(VertData v_in) : TARGET\n"
-	"{\n"
-	"\tfloat best = 0.0;\n"
-	"\tfor (int k = 0; k < 6; k++) {\n"
-	"\t\tfloat ang = (float)k * 0.52359878;\n"
-	"\t\tfloat2 dir = float2(cos(ang), sin(ang)) * texel * gap_step;\n"
-	"\t\tfloat c2a = cos(2.0 * ang);\n"
-	"\t\tfloat s2a = sin(2.0 * ang);\n"
-	"\t\tfloat a = 0.0;\n"
-	"\t\tfloat b = 0.0;\n"
-	"\t\tfor (int i = 1; i <= 6; i++) {\n"
-	"\t\t\tfloat fi = (float)i;\n"
-	"\t\t\tfloat4 p = image.Sample(textureSampler, v_in.uv + dir * fi);\n"
-	"\t\t\tfloat4 q = image.Sample(textureSampler, v_in.uv - dir * fi);\n"
-	"\t\t\ta = max(a, p.a * align_w(p.rgb, c2a, s2a));\n"
-	"\t\t\tb = max(b, q.a * align_w(q.rgb, c2a, s2a));\n"
-	"\t\t}\n"
-	"\t\tbest = max(best, min(a, b));\n"
-	"\t}\n"
-	"\tfloat rej = mask_tex.Sample(textureSampler, v_in.uv).g;\n"
-	"\treturn float4(best * bridge, rej, 0.0, 0.0);\n"
-	"}\n"
-	"\n"
-	"/* 8 - Composition du masque (pleine res) : trait detecte hors zones rejetees\n"
-	" * + liaisons, rendu binaire (traits fins et epais a egalite) */\n"
-	"float4 PSCompose(VertData v_in) : TARGET\n"
-	"{\n"
-	"\tfloat m0 = image.Sample(textureSampler, v_in.uv).a;\n"
-	"\tfloat4 bb = mask_tex.Sample(textureSampler, v_in.uv);\n"
-	"\tfloat m = max(m0 * (1.0 - bb.g), bb.r);\n"
-	"\tm = smoothstep(0.08, 0.40, m);\n"
-	"\treturn float4(m, m, m, m);\n"
-	"}\n"
-	"\n"
-	"/* 9 et 10 - Flou gaussien separable (pleine res) */\n"
-	"float4 PSBlur(VertData v_in) : TARGET\n"
-	"{\n"
-	"\tfloat acc = 0.0;\n"
-	"\tfloat wsum = 0.0;\n"
-	"\tfor (int k = -4; k <= 4; k++) {\n"
-	"\t\tfloat fk = (float)k;\n"
-	"\t\tfloat w = exp(-(fk * fk) / 5.12);\n"
-	"\t\tacc += w * image.Sample(textureSampler, v_in.uv + blur_dir * fk).a;\n"
-	"\t\twsum += w;\n"
-	"\t}\n"
-	"\tfloat b = acc / wsum;\n"
-	"\treturn float4(b, b, b, b);\n"
-	"}\n"
-	"\n"
-	"/* 11 - Fonction de crete : trait fin = son flou ; trait epais = distance au\n"
-	" * bord (crete nette au milieu). r = filtre de sensibilite, a = F */\n"
-	"float4 PSFeat(VertData v_in) : TARGET\n"
-	"{\n"
-	"\tfloat b = mask_tex.Sample(textureSampler, v_in.uv).a * gain;\n"
-	"\tfloat dist = 0.0;\n"
-	"\tfloat m0 = image.Sample(textureSampler, v_in.uv).a;\n"
-	"\tfor (int r = 1; r <= 4; r++) {\n"
-	"\t\tfloat e = m0;\n"
-	"\t\tfor (int k = 0; k < 8; k++) {\n"
-	"\t\t\tfloat ang = (float)k * 0.78539816;\n"
-	"\t\t\tfloat2 d = float2(cos(ang), sin(ang)) * texel_full * (float)r;\n"
-	"\t\t\te = min(e, image.Sample(textureSampler, v_in.uv + d).a);\n"
-	"\t\t}\n"
-	"\t\tdist += e;\n"
-	"\t}\n"
-	"\tfloat f = b + dist * 0.25;\n"
-	"\tfloat gate = smoothstep(gate0, gate0 + 0.15, min(b, 1.5));\n"
-	"\treturn float4(gate, 0.0, 0.0, f);\n"
-	"}\n"
-	"\n"
-	"/* 12 - Ligne centrale : maximum local PERPENDICULAIREMENT au trait */\n"
-	"float4 PSRidge(VertData v_in) : TARGET\n"
-	"{\n"
-	"\tfloat4 ft = image.Sample(textureSampler, v_in.uv);\n"
-	"\tfloat f = ft.a;\n"
-	"\tfloat4 j = mask_tex.Sample(textureSampler, v_in.uv);\n"
-	"\tfloat tr = j.x + j.y + 0.000001;\n"
-	"\tfloat c2 = -(j.x - j.y) / tr;\n"
-	"\tfloat s2 = -2.0 * j.z / tr;\n"
-	"\tfloat coh = sqrt(c2 * c2 + s2 * s2) * smoothstep(0.00001, 0.001, tr);\n"
-	"\tfloat th = 0.5 * atan2(s2, c2);\n"
-	"\tfloat2 n = float2(-sin(th), cos(th)) * texel_full;\n"
-	"\tfloat maxn = 0.0;\n"
-	"\tfor (int i = 1; i <= 3; i++) {\n"
-	"\t\tfloat d = rho * (float)i / 3.0;\n"
-	"\t\tmaxn = max(maxn, image.Sample(textureSampler, v_in.uv + n * d).a);\n"
-	"\t\tmaxn = max(maxn, image.Sample(textureSampler, v_in.uv - n * d).a);\n"
-	"\t}\n"
-	"\tfloat maxi = 0.0;\n"
-	"\tfor (int k = 0; k < 8; k++) {\n"
-	"\t\tfloat ang = (float)k * 0.78539816;\n"
-	"\t\tfloat2 dd = float2(cos(ang), sin(ang)) * texel_full;\n"
-	"\t\tmaxi = max(maxi, image.Sample(textureSampler, v_in.uv + dd * rho * 0.5).a);\n"
-	"\t\tmaxi = max(maxi, image.Sample(textureSampler, v_in.uv + dd * rho).a);\n"
-	"\t}\n"
-	"\tfloat w = smoothstep(0.25, 0.5, coh);\n"
-	"\tfloat maxnb = lerp(maxi, maxn, w);\n"
-	"\tfloat score = saturate((f - maxnb) / (ridge_eps * max(f, 0.001)) + 1.0);\n"
-	"\tfloat c = score * ft.r;\n"
-	"\treturn float4(c, c, c, c);\n"
-	"}\n"
-	"\n"
-	"/* 13 - Elimine les fragments trop courts (points parasites) */\n"
-	"float4 PSPrune(VertData v_in) : TARGET\n"
-	"{\n"
-	"\tfloat c0 = image.Sample(textureSampler, v_in.uv).a;\n"
-	"\tfloat4 j = mask_tex.Sample(textureSampler, v_in.uv);\n"
-	"\tfloat tr = j.x + j.y + 0.000001;\n"
-	"\tfloat c2 = -(j.x - j.y) / tr;\n"
-	"\tfloat s2 = -2.0 * j.z / tr;\n"
-	"\tfloat th = 0.5 * atan2(s2, c2);\n"
-	"\tfloat2 ld = float2(cos(th), sin(th)) * texel_full * prune_step;\n"
-	"\tfloat mass = 0.0;\n"
-	"\tfor (int i = -5; i <= 5; i++)\n"
-	"\t\tmass += image.Sample(textureSampler, v_in.uv + ld * (float)i).a;\n"
-	"\tmass = mass / 11.0;\n"
-	"\tfloat keep = 1.0;\n"
-	"\tif (prune_step > 0.01)\n"
-	"\t\tkeep = smoothstep(0.18, 0.34, mass);\n"
-	"\tfloat c = c0 * keep;\n"
-	"\treturn float4(c, c, c, c);\n"
-	"}\n"
-	"\n"
-	"/* 14 - Stabilisation temporelle (anti-clignotement sans trainee) */\n"
-	"float4 PSTemporal(VertData v_in) : TARGET\n"
-	"{\n"
-	"\tfloat dn = image.Sample(textureSampler, v_in.uv).a / dil_p;\n"
-	"\tfloat cur = smoothstep(dil_r - 2.0 * soft * dil_r, dil_r + 2.0 * soft * dil_r, dn);\n"
-	"\tif (stab <= 0.001 || prev_valid < 0.5)\n"
-	"\t\treturn float4(cur, cur, cur, cur);\n"
-	"\tfloat prev = mask_tex.Sample(textureSampler, v_in.uv).a;\n"
-	"\tfloat nb_max = cur;\n"
-	"\tfor (int k = 0; k < 8; k++) {\n"
-	"\t\tfloat ang = (float)k * 0.78539816;\n"
-	"\t\tfloat2 d = float2(cos(ang), sin(ang)) * texel_full * 2.0;\n"
-	"\t\tfloat ndn = image.Sample(textureSampler, v_in.uv + d).a / dil_p;\n"
-	"\t\tfloat nc = smoothstep(dil_r - 2.0 * soft * dil_r, dil_r + 2.0 * soft * dil_r, ndn);\n"
-	"\t\tnb_max = max(nb_max, nc);\n"
-	"\t}\n"
-	"\tfloat alpha_up = lerp(1.0, 0.55, stab);\n"
-	"\tfloat near_factor = smoothstep(0.02, 0.25, nb_max);\n"
-	"\tfloat alpha_down = lerp(0.95, 1.0 - stab, near_factor);\n"
-	"\tfloat alpha = cur > prev ? alpha_up : alpha_down;\n"
-	"\tfloat out_a = lerp(prev, cur, alpha);\n"
-	"\treturn float4(out_a, out_a, out_a, out_a);\n"
-	"}\n"
-	"\n"
-	"/* 15 - Dessin final sur l'image d'origine */\n"
-	"float4 PSFinal(VertData v_in) : TARGET\n"
-	"{\n"
-	"\tfloat4 c = image.Sample(textureSampler, v_in.uv);\n"
-	"\tfloat a = mask_tex.Sample(textureSampler, v_in.uv).a;\n"
-	"\tif (debug > 0.5)\n"
-	"\t\treturn float4(a, a, a, 1.0);\n"
-	"\treturn float4(lerp(c.rgb, out_color.rgb, a * strength), 1.0);\n"
-	"}\n"
-	"\n"
-	"technique Detect { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSDetect(v_in); } }\n"
-	"technique Pool { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSPool(v_in); } }\n"
-	"technique Trust { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSTrust(v_in); } }\n"
-	"technique RejDil { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSRejDil(v_in); } }\n"
-	"technique Grad { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSGrad(v_in); } }\n"
-	"technique JBox { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSJBox(v_in); } }\n"
-	"technique Bridge { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSBridge(v_in); } }\n"
-	"technique Compose { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSCompose(v_in); } }\n"
-	"technique Blur { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSBlur(v_in); } }\n"
-	"technique Feat { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFeat(v_in); } }\n"
-	"technique Ridge { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSRidge(v_in); } }\n"
-	"technique Prune { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSPrune(v_in); } }\n"
-	"technique Temporal { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSTemporal(v_in); } }\n"
-	"technique Final { pass { vertex_shader = VSDefault(v_in); pixel_shader = PSFinal(v_in); } }\n";
+	"    pass\n"
+	"    {\n"
+	"        vertex_shader = VSDefault(v_in);\n"
+	"        pixel_shader  = PSColorEnhance(v_in);\n"
+	"    }\n"
+	"}\n";
 
-/*DERIVE_BEGIN*/
-struct user_settings {
-	float hue_tol, sat_min, lum_min, trust, gap, align_soft, bridge, sigma, cont, lmin, thick, soft, stab,
-		strength;
+struct udp_packet_header {
+	uint32_t frame_id;
+	uint16_t chunk_index;
+	uint16_t total_chunks;
+	uint32_t payload_size;
 };
 
-struct derived {
-	float hue_c0, hue_c1, sat_min, lum_min, fill_lo, gap_step, bridge, align_lo, align_hi;
-	float blur_step, gain, rho, ridge_eps, gate0, prune_step;
-	float dil_step, dil_p, dil_r, soft, stab, strength;
-};
+struct color_enhancement_filter_data {
+	obs_source_t *context;
 
-static float lerpf(float a, float b, float t)
-{
-	return a + (b - a) * t;
-}
+	/* Network Output settings */
+	bool enable_network_output;
+	char target_ip[64];
+	int target_port;
+	int jpeg_quality;
+	int max_fps;
+	int output_width;
+	int output_height;
+	int pending_width;
+	int pending_height;
 
-static float clampf(float v, float lo, float hi)
-{
-	return v < lo ? lo : (v > hi ? hi : v);
-}
+	/* Crop / Zoom settings */
+	int fov_crop;
+	bool enable_crop_zoom;
+	float zoom_level;
 
-static void compute_derived(const struct user_settings *u, struct derived *d)
-{
-	const float deg2rad = 0.017453292519943295f;
-	float tol = clampf(u->hue_tol, 3.0f, 80.0f);
-	d->hue_c0 = cosf(tol * deg2rad);
-	d->hue_c1 = cosf(tol * 0.5f * deg2rad);
-	d->sat_min = clampf(u->sat_min, 0.0f, 0.8f);
-	d->lum_min = clampf(u->lum_min, 0.0f, 0.8f);
-	d->fill_lo = lerpf(0.70f, 0.40f, clampf(u->trust, 0.0f, 1.0f));
-	float gap = clampf(u->gap, 0.0f, 40.0f);
-	d->gap_step = gap / 12.0f; /* demi-res, 6 pas par cote */
-	d->bridge = gap < 0.5f ? 0.0f : clampf(u->bridge, 0.0f, 1.0f);
-	d->align_lo = lerpf(0.80f, 0.40f, clampf(u->align_soft, 0.0f, 1.0f));
-	d->align_hi = d->align_lo + 0.30f;
-	float sigma = clampf(u->sigma, 0.3f, 4.0f);
-	d->blur_step = sigma / 1.6f;
-	d->gain = sigma * 2.5f > 1.0f ? sigma * 2.5f : 1.0f;
-	d->rho = 1.5f * sigma + 1.0f + 2.0f;
-	d->ridge_eps = lerpf(0.01f, 0.12f, clampf(u->cont, 0.0f, 1.0f));
-	d->gate0 = 0.195f;
-	d->prune_step = clampf(u->lmin, 0.0f, 60.0f) / 5.0f;
-	/* epaisseur : la valeur affichee correspond a la largeur reelle mesuree */
-	float th = clampf(u->thick, 1.0f, 8.0f) - 1.0f;
-	if (th < 0.3f)
-		th = 0.3f;
-	float sd = th * 0.35f > 0.6f ? th * 0.35f : 0.6f;
-	d->dil_step = sd / 1.6f;
-	d->dil_p = erff(1.0f / (2.0f * 1.41421356f * sd));
-	d->dil_r = expf(-((th * 0.5f) * (th * 0.5f)) / (2.0f * sd * sd));
-	d->soft = clampf(u->soft, 0.01f, 0.5f);
-	d->stab = clampf(u->stab, 0.0f, 0.95f);
-	d->strength = clampf(u->strength, 0.0f, 1.0f);
-}
-/*DERIVE_END*/
+	/* Color Enhancement settings */
+	bool enable_color_enhancement;
+	float enhancement_strength;
+	bool reduce_bg_colors;
+	bool adaptive_enhancement;
+	bool enhance_yellow;
+	bool enhance_purple;
+	bool enhance_red;
 
-struct outline_filter {
-	obs_source_t *source;
+	/* Advanced settings */
+	float shadow_rejection;
+	float contrast_crush;
+	bool enable_thickening;
+
+	/* Networking state */
+#ifdef _WIN32
+	SOCKET udp_socket;
+#else
+	int udp_socket;
+#endif
+	struct sockaddr_in target_addr;
+	pthread_mutex_t mutex;
+
+	/* Latest-frame-wins buffer for ultra-low-latency UDP thread */
+	pthread_t network_thread;
+	pthread_mutex_t frame_mutex;
+	pthread_cond_t frame_cond;
+	bool thread_running;
+	bool has_new_frame;
+	uint8_t *frame_buffer;
+	size_t frame_buffer_size;
+	int frame_width;
+	int frame_height;
+	uint32_t frame_counter;
+	uint64_t last_capture_ns;
+
+	/* GPU / Render resources */
 	gs_effect_t *effect;
-	gs_texrender_t *tr_full;            /* pleine res 8 bits : image + masque brut */
-	gs_texrender_t *tr_h1, *tr_h2, *tr_h3; /* demi res 16F */
-	gs_texrender_t *tr_f1, *tr_f2, *tr_f3; /* pleine res 16F */
-	gs_texrender_t *tr_prev;            /* pleine res 16F : masque stabilise frame N-1 */
-	bool has_prev;
-	bool prev_valid;
-	uint32_t prev_w, prev_h;
-	gs_eparam_t *p_image, *p_mask;
-	gs_eparam_t *p_texel, *p_texel_full, *p_blur_dir;
-	gs_eparam_t *p_target, *p_out;
-	gs_eparam_t *p_hue_c0, *p_hue_c1, *p_sat_min, *p_lum_min, *p_fill_lo, *p_gap_step, *p_bridge;
-	gs_eparam_t *p_align_lo, *p_align_hi, *p_gain, *p_rho, *p_ridge_eps, *p_gate0, *p_prune_step;
-	gs_eparam_t *p_dil_p, *p_dil_r, *p_soft, *p_stab, *p_prev_valid, *p_strength, *p_debug;
-	struct vec4 target_color;
-	struct vec4 out_color;
-	bool debug;
-	struct derived d;
+	gs_texrender_t *texrender;
+	gs_stagesurf_t *stagesurface;
+	uint32_t stage_width;
+	uint32_t stage_height;
 };
 
-static const char *of_get_name(void *unused)
+struct jpeg_mem_ctx {
+	uint8_t *data;
+	size_t size;
+	size_t capacity;
+};
+
+#ifdef USE_STB_IMAGE_WRITE
+static void jpeg_write_cb(void *context, void *data, int size)
 {
-	(void)unused;
-	return "Valorant Outline Smooth";
+	struct jpeg_mem_ctx *ctx = context;
+	if (ctx->size + (size_t)size > ctx->capacity) {
+		size_t new_cap = (ctx->capacity == 0) ? 65536 : ctx->capacity * 2;
+		while (new_cap < ctx->size + (size_t)size)
+			new_cap *= 2;
+		uint8_t *new_buf = realloc(ctx->data, new_cap);
+		if (!new_buf)
+			return;
+		ctx->data = new_buf;
+		ctx->capacity = new_cap;
+	}
+	memcpy(ctx->data + ctx->size, data, (size_t)size);
+	ctx->size += (size_t)size;
+}
+#endif
+
+static void send_udp_frame(struct color_enhancement_filter_data *filter,
+			   const uint8_t *payload, size_t payload_len,
+			   uint32_t frame_id)
+{
+	struct sockaddr_in addr;
+	pthread_mutex_lock(&filter->mutex);
+	addr = filter->target_addr;
+	int port = filter->target_port;
+	pthread_mutex_unlock(&filter->mutex);
+
+	if (port <= 0 || addr.sin_addr.s_addr == 0)
+		return;
+
+	uint16_t total_chunks =
+		(uint16_t)((payload_len + UDP_MAX_PAYLOAD - 1) / UDP_MAX_PAYLOAD);
+	uint8_t packet[sizeof(struct udp_packet_header) + UDP_MAX_PAYLOAD];
+
+	for (uint16_t i = 0; i < total_chunks; i++) {
+		size_t offset = (size_t)i * UDP_MAX_PAYLOAD;
+		size_t chunk_len = payload_len - offset;
+		if (chunk_len > UDP_MAX_PAYLOAD)
+			chunk_len = UDP_MAX_PAYLOAD;
+
+		struct udp_packet_header hdr;
+		hdr.frame_id = frame_id;
+		hdr.chunk_index = i;
+		hdr.total_chunks = total_chunks;
+		hdr.payload_size = (uint32_t)chunk_len;
+
+		memcpy(packet, &hdr, sizeof(hdr));
+		memcpy(packet + sizeof(hdr), payload + offset, chunk_len);
+
+		sendto(filter->udp_socket, (const char *)packet,
+		       (int)(sizeof(hdr) + chunk_len), 0,
+		       (const struct sockaddr *)&addr, sizeof(addr));
+	}
 }
 
-static void of_update(void *data, obs_data_t *s)
+static void *network_sender_thread(void *arg)
 {
-	struct outline_filter *f = data;
-	vec4_from_rgba(&f->target_color, (uint32_t)obs_data_get_int(s, "color") | 0xFF000000u);
-	vec4_from_rgba(&f->out_color, (uint32_t)obs_data_get_int(s, "out_color") | 0xFF000000u);
-	struct user_settings u;
-	u.hue_tol = (float)obs_data_get_double(s, "hue_tol");
-	u.sat_min = (float)obs_data_get_double(s, "sat_min");
-	u.lum_min = (float)obs_data_get_double(s, "lum_min");
-	u.trust = (float)obs_data_get_double(s, "trust");
-	u.gap = (float)obs_data_get_double(s, "gap");
-	u.align_soft = (float)obs_data_get_double(s, "align_soft");
-	u.bridge = (float)obs_data_get_double(s, "bridge");
-	u.sigma = (float)obs_data_get_double(s, "sigma");
-	u.cont = (float)obs_data_get_double(s, "cont");
-	u.lmin = (float)obs_data_get_double(s, "lmin");
-	u.thick = (float)obs_data_get_double(s, "thick");
-	u.soft = (float)obs_data_get_double(s, "soft");
-	u.stab = (float)obs_data_get_double(s, "stab");
-	u.strength = (float)obs_data_get_double(s, "strength");
-	compute_derived(&u, &f->d);
-	f->debug = obs_data_get_bool(s, "debug");
+	struct color_enhancement_filter_data *filter = arg;
+	uint8_t *local_buf = NULL;
+	size_t local_cap = 0;
+
+	while (true) {
+		pthread_mutex_lock(&filter->frame_mutex);
+		while (!filter->has_new_frame && filter->thread_running) {
+			pthread_cond_wait(&filter->frame_cond,
+					  &filter->frame_mutex);
+		}
+		if (!filter->thread_running) {
+			pthread_mutex_unlock(&filter->frame_mutex);
+			break;
+		}
+
+		size_t size = filter->frame_buffer_size;
+		int w = filter->frame_width;
+		int h = filter->frame_height;
+		uint32_t frame_id = filter->frame_counter;
+		int quality = filter->jpeg_quality;
+
+		if (size > local_cap) {
+			uint8_t *nb = realloc(local_buf, size);
+			if (!nb) {
+				filter->has_new_frame = false;
+				pthread_mutex_unlock(&filter->frame_mutex);
+				continue;
+			}
+			local_buf = nb;
+			local_cap = size;
+		}
+		memcpy(local_buf, filter->frame_buffer, size);
+		filter->has_new_frame = false;
+		pthread_mutex_unlock(&filter->frame_mutex);
+
+#ifdef USE_STB_IMAGE_WRITE
+		struct jpeg_mem_ctx jpeg = {0};
+		if (stbi_write_jpg_to_func(jpeg_write_cb, &jpeg, w, h, 4,
+					   local_buf, quality) &&
+		    jpeg.size > 0) {
+			send_udp_frame(filter, jpeg.data, jpeg.size, frame_id);
+		}
+		free(jpeg.data);
+#else
+		UNUSED_PARAMETER(w);
+		UNUSED_PARAMETER(h);
+		UNUSED_PARAMETER(quality);
+		/* Fallback: send raw frame if no JPEG encoder is linked */
+		send_udp_frame(filter, local_buf, size, frame_id);
+#endif
+	}
+
+	free(local_buf);
+	return NULL;
 }
 
-static void *of_create(obs_data_t *settings, obs_source_t *source)
+static const char *color_filter_get_name(void *unused)
 {
-	struct outline_filter *f = bzalloc(sizeof(*f));
-	f->source = source;
+	UNUSED_PARAMETER(unused);
+	return "Ultra-low Latency Color Enhancement";
+}
+
+static void parse_output_resolution(const char *res, int *width, int *height)
+{
+	if (!res) {
+		*width = 512;
+		*height = 288;
+		return;
+	}
+
+	if (strcmp(res, "256x256") == 0) {
+		*width = 256;
+		*height = 256;
+	} else if (strcmp(res, "256x144") == 0) {
+		*width = 256;
+		*height = 144;
+	} else if (strcmp(res, "320x320") == 0) {
+		*width = 320;
+		*height = 320;
+	} else if (strcmp(res, "320x180") == 0) {
+		*width = 320;
+		*height = 180;
+	} else if (strcmp(res, "512x512") == 0) {
+		*width = 512;
+		*height = 512;
+	} else if (strcmp(res, "512x288") == 0) {
+		*width = 512;
+		*height = 288;
+	} else if (strcmp(res, "640x640") == 0) {
+		*width = 640;
+		*height = 640;
+	} else if (strcmp(res, "640x360") == 0) {
+		*width = 640;
+		*height = 360;
+	} else if (strcmp(res, "736x736") == 0) {
+		*width = 736;
+		*height = 736;
+	} else if (strcmp(res, "736x414") == 0) {
+		*width = 736;
+		*height = 414;
+	} else if (strcmp(res, "1280x720") == 0) {
+		*width = 1280;
+		*height = 720;
+	} else {
+		*width = 512;
+		*height = 288;
+	}
+}
+
+static void color_filter_update(void *data, obs_data_t *settings)
+{
+	struct color_enhancement_filter_data *filter = data;
+
+	const char *ip = obs_data_get_string(settings, "target_ip");
+	if (ip) {
+		snprintf(filter->target_ip, sizeof(filter->target_ip), "%s", ip);
+	} else {
+		filter->target_ip[0] = '\0';
+	}
+
+	filter->target_port = (int)obs_data_get_int(settings, "target_port");
+	filter->jpeg_quality = (int)obs_data_get_int(settings, "jpeg_quality");
+	filter->max_fps = (int)obs_data_get_int(settings, "max_fps");
+
+	int fov = (int)obs_data_get_int(settings, "fov_crop");
+	filter->fov_crop = (fov > 1) ? fov : 1;
+
+	filter->enable_network_output =
+		obs_data_get_bool(settings, "enable_network_output");
+	filter->enable_crop_zoom =
+		obs_data_get_bool(settings, "enable_crop_zoom");
+
+	float zoom = (float)obs_data_get_double(settings, "zoom_level");
+	filter->zoom_level = (zoom > 1.0f) ? zoom : 1.0f;
+
+	filter->enhancement_strength =
+		(float)obs_data_get_double(settings, "enhancement_strength");
+	filter->reduce_bg_colors =
+		obs_data_get_bool(settings, "reduce_bg_colors");
+	filter->adaptive_enhancement =
+		obs_data_get_bool(settings, "adaptive_enhancement");
+	filter->enable_color_enhancement =
+		obs_data_get_bool(settings, "enable_color_enhancement");
+	filter->enhance_yellow = obs_data_get_bool(settings, "enhance_yellow");
+	filter->enhance_purple = obs_data_get_bool(settings, "enhance_purple");
+	filter->enhance_red = obs_data_get_bool(settings, "enhance_red");
+
+	if (obs_data_has_user_value(settings, "shadow_rejection") ||
+	    obs_data_has_default_value(settings, "shadow_rejection")) {
+		filter->shadow_rejection =
+			(float)obs_data_get_double(settings, "shadow_rejection");
+	} else {
+		filter->shadow_rejection = 0.15f;
+	}
+
+	if (obs_data_has_user_value(settings, "contrast_crush") ||
+	    obs_data_has_default_value(settings, "contrast_crush")) {
+		filter->contrast_crush =
+			(float)obs_data_get_double(settings, "contrast_crush");
+	} else {
+		filter->contrast_crush = 1.0f;
+	}
+
+	filter->enable_thickening =
+		obs_data_get_bool(settings, "enable_thickening");
+
+	const char *res = obs_data_get_string(settings, "output_resolution");
+	int w = 512, h = 288;
+	parse_output_resolution(res, &w, &h);
+
+	pthread_mutex_lock(&filter->mutex);
+	filter->output_width = w;
+	filter->output_height = h;
+	filter->pending_width = w;
+	filter->pending_height = h;
+
+	if (filter->target_ip[0] != '\0' && filter->target_port > 0 &&
+	    filter->target_port <= 65535) {
+		memset(&filter->target_addr, 0, sizeof(filter->target_addr));
+		filter->target_addr.sin_family = AF_INET;
+		filter->target_addr.sin_port = htons((uint16_t)filter->target_port);
+		if (inet_pton(AF_INET, filter->target_ip,
+			      &filter->target_addr.sin_addr) != 1) {
+			filter->target_addr.sin_addr.s_addr = 0;
+			filter->target_port = 0;
+		}
+	} else {
+		memset(&filter->target_addr, 0, sizeof(filter->target_addr));
+		filter->target_port = 0;
+	}
+	pthread_mutex_unlock(&filter->mutex);
+}
+
+static void *color_filter_create(obs_data_t *settings, obs_source_t *context)
+{
+	struct color_enhancement_filter_data *filter =
+		bzalloc(sizeof(struct color_enhancement_filter_data));
+	filter->context = context;
+
+	filter->jpeg_quality = 70;
+	filter->max_fps = 240;
+	filter->fov_crop = 800;
+	filter->output_width = 512;
+	filter->output_height = 288;
+	filter->pending_width = 512;
+	filter->pending_height = 288;
+	filter->zoom_level = 1.0f;
+	filter->enhancement_strength = 1.0f;
+	filter->shadow_rejection = 0.15f;
+	filter->contrast_crush = 1.0f;
+	filter->enable_thickening = false;
+
+	pthread_mutex_init(&filter->mutex, NULL);
+	pthread_mutex_init(&filter->frame_mutex, NULL);
+	pthread_cond_init(&filter->frame_cond, NULL);
+
+#ifdef _WIN32
+	WSADATA wsa_data;
+	WSAStartup(MAKEWORD(2, 2), &wsa_data);
+	filter->udp_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (filter->udp_socket == INVALID_SOCKET) {
+		blog(LOG_WARNING, "[color-filter] socket creation failed: %d",
+		     WSAGetLastError());
+	} else {
+		int sndbuf = 0x40000; /* 256 KB */
+		setsockopt(filter->udp_socket, SOL_SOCKET, SO_SNDBUF,
+			   (const char *)&sndbuf, sizeof(sndbuf));
+		u_long nonblocking = 1;
+		ioctlsocket(filter->udp_socket, FIONBIO, &nonblocking);
+	}
+#else
+	filter->udp_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+	if (filter->udp_socket >= 0) {
+		int flags = fcntl(filter->udp_socket, F_GETFL, 0);
+		fcntl(filter->udp_socket, F_SETFL, flags | O_NONBLOCK);
+	}
+#endif
+
 	obs_enter_graphics();
 	char *err = NULL;
-	f->effect = gs_effect_create(EFFECT_SRC, "valorant_outline_smooth", &err);
-	if (!f->effect) {
-		blog(LOG_ERROR, "[outline-smooth] shader error: %s", err ? err : "?");
-	} else {
-#define P(n) gs_effect_get_param_by_name(f->effect, n)
-		f->p_image = P("image");
-		f->p_mask = P("mask_tex");
-		f->p_texel = P("texel");
-		f->p_texel_full = P("texel_full");
-		f->p_blur_dir = P("blur_dir");
-		f->p_target = P("target_color");
-		f->p_out = P("out_color");
-		f->p_hue_c0 = P("hue_c0");
-		f->p_hue_c1 = P("hue_c1");
-		f->p_sat_min = P("sat_min");
-		f->p_lum_min = P("lum_min");
-		f->p_fill_lo = P("fill_lo");
-		f->p_gap_step = P("gap_step");
-		f->p_bridge = P("bridge");
-		f->p_align_lo = P("align_lo");
-		f->p_align_hi = P("align_hi");
-		f->p_gain = P("gain");
-		f->p_rho = P("rho");
-		f->p_ridge_eps = P("ridge_eps");
-		f->p_gate0 = P("gate0");
-		f->p_prune_step = P("prune_step");
-		f->p_dil_p = P("dil_p");
-		f->p_dil_r = P("dil_r");
-		f->p_soft = P("soft");
-		f->p_stab = P("stab");
-		f->p_prev_valid = P("prev_valid");
-		f->p_strength = P("strength");
-		f->p_debug = P("debug");
-#undef P
+	filter->effect = gs_effect_create(COLOR_ENHANCE_EFFECT_SRC,
+					  "color_enhance_effect", &err);
+	if (!filter->effect) {
+		blog(LOG_ERROR, "[color-filter] effect compile error: %s",
+		     err ? err : "unknown");
+		bfree(err);
 	}
-	bfree(err);
-	f->tr_full = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
-	f->tr_h1 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-	f->tr_h2 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-	f->tr_h3 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-	f->tr_f1 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-	f->tr_f2 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-	f->tr_f3 = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
-	f->tr_prev = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+	filter->texrender = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	obs_leave_graphics();
-	of_update(f, settings);
-	return f;
+
+	filter->thread_running = true;
+	pthread_create(&filter->network_thread, NULL, network_sender_thread,
+		       filter);
+
+	color_filter_update(filter, settings);
+	return filter;
 }
 
-static void destroy_tr(gs_texrender_t *t)
+static void color_filter_destroy(void *data)
 {
-	if (t)
-		gs_texrender_destroy(t);
-}
+	struct color_enhancement_filter_data *filter = data;
+	if (!filter)
+		return;
 
-static void of_destroy(void *data)
-{
-	struct outline_filter *f = data;
+	pthread_mutex_lock(&filter->frame_mutex);
+	filter->thread_running = false;
+	pthread_cond_signal(&filter->frame_cond);
+	pthread_mutex_unlock(&filter->frame_mutex);
+	pthread_join(filter->network_thread, NULL);
+
+#ifdef _WIN32
+	if (filter->udp_socket != INVALID_SOCKET) {
+		closesocket(filter->udp_socket);
+	}
+	WSACleanup();
+#else
+	if (filter->udp_socket >= 0) {
+		close(filter->udp_socket);
+	}
+#endif
+
 	obs_enter_graphics();
-	if (f->effect)
-		gs_effect_destroy(f->effect);
-	destroy_tr(f->tr_full);
-	destroy_tr(f->tr_h1);
-	destroy_tr(f->tr_h2);
-	destroy_tr(f->tr_h3);
-	destroy_tr(f->tr_f1);
-	destroy_tr(f->tr_f2);
-	destroy_tr(f->tr_f3);
-	destroy_tr(f->tr_prev);
+	if (filter->texrender)
+		gs_texrender_destroy(filter->texrender);
+	if (filter->stagesurface)
+		gs_stagesurface_destroy(filter->stagesurface);
+	if (filter->effect)
+		gs_effect_destroy(filter->effect);
 	obs_leave_graphics();
-	bfree(f);
+
+	bfree(filter->frame_buffer);
+	pthread_cond_destroy(&filter->frame_cond);
+	pthread_mutex_destroy(&filter->frame_mutex);
+	pthread_mutex_destroy(&filter->mutex);
+	bfree(filter);
 }
 
-static void of_defaults(obs_data_t *s)
+static void color_filter_get_defaults(obs_data_t *settings)
 {
-	/* violet (0xAABBGGRR) : R=200 G=60 B=255 */
-	obs_data_set_default_int(s, "color", 0xFFFF3CC8);
-	obs_data_set_default_int(s, "out_color", 0xFFFF3CC8);
-	obs_data_set_default_double(s, "hue_tol", 28.0);
-	obs_data_set_default_double(s, "sat_min", 0.20);
-	obs_data_set_default_double(s, "lum_min", 0.10);
-	obs_data_set_default_double(s, "trust", 0.75);
-	obs_data_set_default_double(s, "gap", 20.0);
-	obs_data_set_default_double(s, "align_soft", 0.62);
-	obs_data_set_default_double(s, "bridge", 1.0);
-	obs_data_set_default_double(s, "sigma", 0.90);
-	obs_data_set_default_double(s, "cont", 0.30);
-	obs_data_set_default_double(s, "lmin", 10.0);
-	obs_data_set_default_double(s, "thick", 4.0);
-	obs_data_set_default_double(s, "soft", 0.12);
-	obs_data_set_default_double(s, "stab", 0.70);
-	obs_data_set_default_double(s, "strength", 1.0);
-	obs_data_set_default_bool(s, "debug", false);
+	obs_data_set_default_int(settings, "jpeg_quality", 70);
+	obs_data_set_default_int(settings, "max_fps", 240);
+	obs_data_set_default_int(settings, "fov_crop", 800);
+	obs_data_set_default_double(settings, "zoom_level", 1.0);
+	obs_data_set_default_double(settings, "enhancement_strength", 1.0);
+	obs_data_set_default_double(settings, "shadow_rejection", 0.15);
+	obs_data_set_default_double(settings, "contrast_crush", 1.0);
+	obs_data_set_default_string(settings, "output_resolution", "512x288");
+	obs_data_set_default_int(settings, "target_port", 1);
 }
 
-static obs_properties_t *of_properties(void *data)
+static obs_properties_t *color_filter_get_properties(void *data)
 {
-	(void)data;
-	obs_properties_t *p = obs_properties_create();
-	obs_properties_add_color(p, "color", "Couleur du contour dans le jeu");
-	obs_properties_add_float_slider(p, "hue_tol", "1 - Tolérance de teinte (°)", 5.0, 70.0, 0.5);
-	obs_properties_add_float_slider(p, "sat_min", "2 - Saturation minimale (haut = ignore les gris)", 0.0, 0.7,
-					0.005);
-	obs_properties_add_float_slider(p, "lum_min", "3 - Luminosité minimale (bas = capte le très sombre)", 0.0, 0.7,
-					0.005);
-	obs_properties_add_float_slider(p, "trust", "4 - Confiance (haut = ignore les petites taches pleines)", 0.0,
-					1.0, 0.005);
-	obs_properties_add_float_slider(p, "gap", "5 - Distance de liaison (px, 0 = off)", 0.0, 40.0, 0.5);
-	obs_properties_add_float_slider(p, "align_soft", "6 - Souplesse d'alignement (haut = relie plus)", 0.0, 1.0,
-					0.005);
-	obs_properties_add_float_slider(p, "bridge", "7 - Force de liaison", 0.0, 1.0, 0.005);
-	obs_properties_add_float_slider(p, "sigma", "8 - Lissage de la forme (px)", 0.4, 4.0, 0.01);
-	obs_properties_add_float_slider(p, "cont", "9 - Continuité du trait", 0.0, 1.0, 0.005);
-	obs_properties_add_float_slider(p, "lmin", "10 - Longueur minimale d'un trait (px)", 0.0, 40.0, 0.5);
-	obs_properties_add_float_slider(p, "thick", "11 - Épaisseur du trait (px)", 1.0, 8.0, 0.05);
-	obs_properties_add_float_slider(p, "soft", "12 - Douceur des bords", 0.01, 0.4, 0.005);
-	obs_properties_add_float_slider(p, "strength", "13 - Opacité", 0.0, 1.0, 0.005);
-	obs_properties_add_float_slider(p, "stab", "14 - Anti-clignotement (stabilisation)", 0.0, 0.95, 0.01);
-	obs_properties_add_color(p, "out_color", "Couleur du contour affiché");
-	obs_properties_add_bool(p, "debug", "Afficher le masque (réglage)");
-	return p;
+	UNUSED_PARAMETER(data);
+	obs_properties_t *props = obs_properties_create();
+
+	obs_properties_t *net_group = obs_properties_create();
+	obs_property_t *res_list = obs_properties_add_list(
+		net_group, "output_resolution", "Output Resolution",
+		OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(res_list, "256x256 (1:1)", "256x256");
+	obs_property_list_add_string(res_list, "256x144 (16:9)", "256x144");
+	obs_property_list_add_string(res_list, "320x320 (1:1)", "320x320");
+	obs_property_list_add_string(res_list, "320x180 (16:9)", "320x180");
+	obs_property_list_add_string(res_list, "512x512 (1:1)", "512x512");
+	obs_property_list_add_string(
+		res_list, "512x288 (16:9) — Balanced • High Bandwidth",
+		"512x288");
+	obs_property_list_add_string(res_list, "640x640 (1:1)", "640x640");
+	obs_property_list_add_string(res_list, "640x360 (16:9)", "640x360");
+	obs_property_list_add_string(res_list, "736x736 (1:1)", "736x736");
+	obs_property_list_add_string(res_list, "736x414 (16:9)", "736x414");
+	obs_property_list_add_string(res_list, "1280x720 (16:9)", "1280x720");
+
+	obs_properties_add_text(net_group, "target_ip", "Target IP Address",
+				OBS_TEXT_DEFAULT);
+	obs_properties_add_int(net_group, "target_port", "Target Port", 1, 65535,
+			       1);
+	obs_properties_add_int_slider(net_group, "jpeg_quality", "JPEG Quality",
+				      1, 100, 1);
+	obs_properties_add_int_slider(net_group, "max_fps", "Max Network FPS",
+				      1, 240, 1);
+	obs_properties_add_group(props, "enable_network_output",
+				 "Network Output", OBS_GROUP_CHECKABLE,
+				 net_group);
+
+	obs_properties_add_int_slider(props, "fov_crop", "FOV (Crop Size)", 1,
+				      4096, 1);
+
+	obs_properties_t *zoom_group = obs_properties_create();
+	obs_properties_add_float_slider(zoom_group, "zoom_level", "Zoom Level",
+					1.0, 10.0, 0.01);
+	obs_properties_add_group(props, "enable_crop_zoom", "Zoom",
+				 OBS_GROUP_CHECKABLE, zoom_group);
+
+	obs_properties_t *color_group = obs_properties_create();
+	obs_properties_add_float_slider(color_group, "enhancement_strength",
+					"Enhancement Strength", 0.0, 10.0, 0.01);
+	obs_properties_add_bool(color_group, "reduce_bg_colors",
+				"Reduce Background Colors");
+	obs_properties_add_bool(color_group, "adaptive_enhancement",
+				"Adaptive Enhancement");
+	obs_properties_add_bool(color_group, "enhance_yellow",
+				"Enhance Yellow Tones");
+	obs_properties_add_bool(color_group, "enhance_purple",
+				"Enhance Purple Tones");
+	obs_properties_add_bool(color_group, "enhance_red",
+				"Enhance Red Tones");
+	obs_properties_add_group(props, "enable_color_enhancement",
+				 "Color Enhancement", OBS_GROUP_CHECKABLE,
+				 color_group);
+
+	obs_properties_t *adv_group = obs_properties_create();
+	obs_properties_add_float_slider(adv_group, "shadow_rejection",
+					"Shadow Rejection", 0.0, 1.0, 0.01);
+	obs_properties_add_float_slider(adv_group, "contrast_crush",
+					"Contrast Crush (Darken BG)", 0.0, 10.0,
+					0.01);
+	obs_properties_add_bool(adv_group, "enable_thickening",
+				"Enable Outline Thickening (Dilation)");
+	obs_properties_add_group(props, "advanced_group", "Advanced",
+				 OBS_GROUP_NORMAL, adv_group);
+
+	return props;
 }
 
-/* Re-applique TOUS les parametres : indispensable avant CHAQUE passe,
- * car libobs les efface a la fin de chaque technique. */
-static void apply_params(struct outline_filter *f, const struct vec2 *texel, const struct vec2 *texel_full,
-			 const struct vec2 *blur_dir)
+static void color_filter_video_tick(void *data, float seconds)
 {
-	const struct derived *d = &f->d;
-	gs_effect_set_vec2(f->p_texel, texel);
-	gs_effect_set_vec2(f->p_texel_full, texel_full);
-	gs_effect_set_vec2(f->p_blur_dir, blur_dir);
-	gs_effect_set_vec4(f->p_target, &f->target_color);
-	gs_effect_set_vec4(f->p_out, &f->out_color);
-	gs_effect_set_float(f->p_hue_c0, d->hue_c0);
-	gs_effect_set_float(f->p_hue_c1, d->hue_c1);
-	gs_effect_set_float(f->p_sat_min, d->sat_min);
-	gs_effect_set_float(f->p_lum_min, d->lum_min);
-	gs_effect_set_float(f->p_fill_lo, d->fill_lo);
-	gs_effect_set_float(f->p_gap_step, d->gap_step);
-	gs_effect_set_float(f->p_bridge, d->bridge);
-	gs_effect_set_float(f->p_align_lo, d->align_lo);
-	gs_effect_set_float(f->p_align_hi, d->align_hi);
-	gs_effect_set_float(f->p_gain, d->gain);
-	gs_effect_set_float(f->p_rho, d->rho);
-	gs_effect_set_float(f->p_ridge_eps, d->ridge_eps);
-	gs_effect_set_float(f->p_gate0, d->gate0);
-	gs_effect_set_float(f->p_prune_step, d->prune_step);
-	gs_effect_set_float(f->p_dil_p, d->dil_p);
-	gs_effect_set_float(f->p_dil_r, d->dil_r);
-	gs_effect_set_float(f->p_soft, d->soft);
-	gs_effect_set_float(f->p_stab, d->stab);
-	gs_effect_set_float(f->p_prev_valid, f->prev_valid ? 1.0f : 0.0f);
-	gs_effect_set_float(f->p_strength, d->strength);
-	gs_effect_set_float(f->p_debug, f->debug ? 1.0f : 0.0f);
+	UNUSED_PARAMETER(data);
+	UNUSED_PARAMETER(seconds);
 }
 
-struct dims {
-	uint32_t w, h, hw, hh;
-	struct vec2 texel, texel_full, zero;
-};
-
-/* Rend `tech` dans `dst` (dw x dh) en lisant `src` (et `src2` si non nul). */
-static bool draw_pass(struct outline_filter *f, gs_texrender_t *dst, uint32_t dw, uint32_t dh, gs_texture_t *src,
-		      gs_texture_t *src2, const char *tech, const struct dims *dm, const struct vec2 *blur_dir)
+static void set_effect_params(struct color_enhancement_filter_data *filter,
+			      uint32_t src_w, uint32_t src_h)
 {
-	gs_texrender_reset(dst);
-	if (!gs_texrender_begin(dst, dw, dh))
-		return false;
-	struct vec4 clear;
-	vec4_zero(&clear);
-	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
-	gs_ortho(0.0f, (float)dw, 0.0f, (float)dh, -100.0f, 100.0f);
-	gs_blend_state_push();
-	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-	apply_params(f, &dm->texel, &dm->texel_full, blur_dir);
-	gs_effect_set_texture(f->p_image, src);
-	if (src2)
-		gs_effect_set_texture(f->p_mask, src2);
-	while (gs_effect_loop(f->effect, tech))
-		gs_draw_sprite(src, 0, dw, dh);
-	gs_blend_state_pop();
-	gs_texrender_end(dst);
-	return true;
+	struct vec2 texel = {1.0f / (float)(src_w ? src_w : 1),
+			     1.0f / (float)(src_h ? src_h : 1)};
+	struct vec2 uv_scale = {1.0f, 1.0f};
+	struct vec2 uv_offset = {0.0f, 0.0f};
+
+	if (filter->enable_crop_zoom && filter->zoom_level > 1.0f) {
+		float inv_z = 1.0f / filter->zoom_level;
+		uv_scale.x = inv_z;
+		uv_scale.y = inv_z;
+		uv_offset.x = (1.0f - inv_z) * 0.5f;
+		uv_offset.y = (1.0f - inv_z) * 0.5f;
+	}
+
+	gs_effect_set_vec2(gs_effect_get_param_by_name(filter->effect, "texel_size"),
+			   &texel);
+	gs_effect_set_vec2(gs_effect_get_param_by_name(filter->effect, "uv_scale"),
+			   &uv_scale);
+	gs_effect_set_vec2(gs_effect_get_param_by_name(filter->effect, "uv_offset"),
+			   &uv_offset);
+	gs_effect_set_bool(
+		gs_effect_get_param_by_name(filter->effect,
+					    "enable_color_enhancement"),
+		filter->enable_color_enhancement);
+	gs_effect_set_float(
+		gs_effect_get_param_by_name(filter->effect,
+					    "enhancement_strength"),
+		filter->enhancement_strength);
+	gs_effect_set_bool(
+		gs_effect_get_param_by_name(filter->effect, "reduce_bg_colors"),
+		filter->reduce_bg_colors);
+	gs_effect_set_bool(
+		gs_effect_get_param_by_name(filter->effect,
+					    "adaptive_enhancement"),
+		filter->adaptive_enhancement);
+	gs_effect_set_bool(
+		gs_effect_get_param_by_name(filter->effect, "enhance_yellow"),
+		filter->enhance_yellow);
+	gs_effect_set_bool(
+		gs_effect_get_param_by_name(filter->effect, "enhance_purple"),
+		filter->enhance_purple);
+	gs_effect_set_bool(
+		gs_effect_get_param_by_name(filter->effect, "enhance_red"),
+		filter->enhance_red);
+	gs_effect_set_float(
+		gs_effect_get_param_by_name(filter->effect, "shadow_rejection"),
+		filter->shadow_rejection);
+	gs_effect_set_float(
+		gs_effect_get_param_by_name(filter->effect, "contrast_crush"),
+		filter->contrast_crush);
+	gs_effect_set_bool(
+		gs_effect_get_param_by_name(filter->effect, "enable_thickening"),
+		filter->enable_thickening);
 }
 
-static gs_texture_t *tex_of(gs_texrender_t *t)
+static void color_filter_video_render(void *data, gs_effect_t *effect)
 {
-	return gs_texrender_get_texture(t);
-}
+	struct color_enhancement_filter_data *filter = data;
+	UNUSED_PARAMETER(effect);
 
-static void of_render(void *data, gs_effect_t *unused)
-{
-	(void)unused;
-	struct outline_filter *f = data;
-	if (!f->effect || !f->tr_full || !f->tr_h1 || !f->tr_h2 || !f->tr_h3 || !f->tr_f1 || !f->tr_f2 ||
-	    !f->tr_f3 || !f->tr_prev || !f->p_image || !f->p_mask) {
-		obs_source_skip_video_filter(f->source);
+	obs_source_t *target = obs_filter_get_target(filter->context);
+	uint32_t src_w = target ? obs_source_get_base_width(target) : 0;
+	uint32_t src_h = target ? obs_source_get_base_height(target) : 0;
+
+	if (!filter->effect) {
+		obs_source_skip_video_filter(filter->context);
 		return;
 	}
-	obs_source_t *target = obs_filter_get_target(f->source);
-	uint32_t w = obs_source_get_base_width(target);
-	uint32_t h = obs_source_get_base_height(target);
-	if (!w || !h) {
-		f->has_prev = false;
-		obs_source_skip_video_filter(f->source);
+
+	if (!obs_source_process_filter_begin(filter->context, GS_RGBA,
+					     OBS_ALLOW_DIRECT_RENDERING))
 		return;
+
+	set_effect_params(filter, src_w, src_h);
+	obs_source_process_filter_end(filter->context, filter->effect, 0, 0);
+
+	if (!filter->enable_network_output || !filter->texrender)
+		return;
+
+	uint64_t now_ns = os_gettime_ns();
+	uint64_t min_interval_ns =
+		(filter->max_fps > 0) ? (1000000000ULL / (uint64_t)filter->max_fps)
+				      : 0;
+	if (now_ns - filter->last_capture_ns < min_interval_ns)
+		return;
+	filter->last_capture_ns = now_ns;
+
+	uint32_t out_w = (uint32_t)filter->output_width;
+	uint32_t out_h = (uint32_t)filter->output_height;
+	if (out_w == 0 || out_h == 0)
+		return;
+
+	if (!filter->stagesurface || filter->stage_width != out_w ||
+	    filter->stage_height != out_h) {
+		if (filter->stagesurface)
+			gs_stagesurface_destroy(filter->stagesurface);
+		filter->stagesurface =
+			gs_stagesurface_create(out_w, out_h, GS_RGBA);
+		filter->stage_width = out_w;
+		filter->stage_height = out_h;
 	}
-	f->prev_valid = f->has_prev && f->prev_w == w && f->prev_h == h;
 
-	struct dims dm;
-	dm.w = w;
-	dm.h = h;
-	dm.hw = w / 2 > 0 ? w / 2 : 1;
-	dm.hh = h / 2 > 0 ? h / 2 : 1;
-	vec2_set(&dm.texel, 1.0f / (float)dm.hw, 1.0f / (float)dm.hh);
-	vec2_set(&dm.texel_full, 1.0f / (float)w, 1.0f / (float)h);
-	vec2_zero(&dm.zero);
+	gs_texrender_reset(filter->texrender);
+	if (gs_texrender_begin(filter->texrender, out_w, out_h)) {
+		struct vec4 clear_color = {0};
+		gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
+		gs_ortho(0.0f, (float)src_w, 0.0f, (float)src_h, -100.0f, 100.0f);
+		obs_source_video_render(target);
+		gs_texrender_end(filter->texrender);
 
-	struct vec2 blur_h, blur_v, dil_h, dil_v;
-	vec2_set(&blur_h, f->d.blur_step / (float)w, 0.0f);
-	vec2_set(&blur_v, 0.0f, f->d.blur_step / (float)h);
-	vec2_set(&dil_h, f->d.dil_step / (float)w, 0.0f);
-	vec2_set(&dil_v, 0.0f, f->d.dil_step / (float)h);
+		gs_texture_t *tex = gs_texrender_get_texture(filter->texrender);
+		if (tex && filter->stagesurface) {
+			gs_stage_texture(filter->stagesurface, tex);
+			uint8_t *mapped_data = NULL;
+			uint32_t linesize = 0;
+			if (gs_stagesurface_map(filter->stagesurface,
+						&mapped_data, &linesize)) {
+				size_t needed = (size_t)out_w * out_h * 4;
+				pthread_mutex_lock(&filter->frame_mutex);
+				if (needed > filter->frame_buffer_size) {
+					filter->frame_buffer = brealloc(
+						filter->frame_buffer, needed);
+					filter->frame_buffer_size = needed;
+				}
+				for (uint32_t y = 0; y < out_h; y++) {
+					memcpy(filter->frame_buffer +
+						       (size_t)y * out_w * 4,
+					       mapped_data + (size_t)y * linesize,
+					       (size_t)out_w * 4);
+				}
+				filter->frame_width = (int)out_w;
+				filter->frame_height = (int)out_h;
+				filter->frame_counter++;
+				filter->has_new_frame = true;
+				pthread_cond_signal(&filter->frame_cond);
+				pthread_mutex_unlock(&filter->frame_mutex);
 
-	if (!obs_source_process_filter_begin(f->source, GS_RGBA, OBS_NO_DIRECT_RENDERING))
-		return;
-
-	/* Passe 1 : Detect (pleine resolution) */
-	gs_texrender_reset(f->tr_full);
-	if (!gs_texrender_begin(f->tr_full, w, h)) {
-		f->has_prev = false;
-		obs_source_skip_video_filter(f->source);
-		return;
+				gs_stagesurface_unmap(filter->stagesurface);
+			}
+		}
 	}
-	struct vec4 clear;
-	vec4_zero(&clear);
-	gs_clear(GS_CLEAR_COLOR, &clear, 0.0f, 0);
-	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
-	gs_blend_state_push();
-	gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-	apply_params(f, &dm.texel, &dm.texel_full, &dm.zero);
-	obs_source_process_filter_tech_end(f->source, f->effect, w, h, "Detect");
-	gs_blend_state_pop();
-	gs_texrender_end(f->tr_full);
-
-	gs_texture_t *full = tex_of(f->tr_full);
-	if (!full)
-		goto fail;
-
-	/* Demi-resolution */
-	if (!draw_pass(f, f->tr_h1, dm.hw, dm.hh, full, NULL, "Pool", &dm, &dm.zero))
-		goto fail;
-	if (!draw_pass(f, f->tr_h2, dm.hw, dm.hh, tex_of(f->tr_h1), NULL, "Trust", &dm, &dm.zero))
-		goto fail;
-	if (!draw_pass(f, f->tr_h3, dm.hw, dm.hh, tex_of(f->tr_h1), tex_of(f->tr_h2), "RejDil", &dm, &dm.zero))
-		goto fail;
-	if (!draw_pass(f, f->tr_h2, dm.hw, dm.hh, tex_of(f->tr_h3), NULL, "Grad", &dm, &dm.zero))
-		goto fail;
-	if (!draw_pass(f, f->tr_h1, dm.hw, dm.hh, tex_of(f->tr_h2), NULL, "JBox", &dm, &dm.zero))
-		goto fail;
-	if (!draw_pass(f, f->tr_h2, dm.hw, dm.hh, tex_of(f->tr_h1), tex_of(f->tr_h3), "Bridge", &dm, &dm.zero))
-		goto fail;
-
-	/* Pleine resolution */
-	if (!draw_pass(f, f->tr_f1, w, h, full, tex_of(f->tr_h2), "Compose", &dm, &dm.zero))
-		goto fail;
-	if (!draw_pass(f, f->tr_f2, w, h, tex_of(f->tr_f1), NULL, "Blur", &dm, &blur_h))
-		goto fail;
-	if (!draw_pass(f, f->tr_f3, w, h, tex_of(f->tr_f2), NULL, "Blur", &dm, &blur_v))
-		goto fail;
-	if (!draw_pass(f, f->tr_f2, w, h, tex_of(f->tr_f1), tex_of(f->tr_f3), "Feat", &dm, &dm.zero))
-		goto fail;
-	if (!draw_pass(f, f->tr_f1, w, h, tex_of(f->tr_f2), tex_of(f->tr_h1), "Ridge", &dm, &dm.zero))
-		goto fail;
-	if (!draw_pass(f, f->tr_f3, w, h, tex_of(f->tr_f1), tex_of(f->tr_h1), "Prune", &dm, &dm.zero))
-		goto fail;
-	if (!draw_pass(f, f->tr_f2, w, h, tex_of(f->tr_f3), NULL, "Blur", &dm, &dil_h))
-		goto fail;
-	if (!draw_pass(f, f->tr_f1, w, h, tex_of(f->tr_f2), NULL, "Blur", &dm, &dil_v))
-		goto fail;
-
-	/* Stabilisation temporelle : passe toujours une texture valide pour mask_tex */
-	gs_texture_t *prev_tex = f->prev_valid ? tex_of(f->tr_prev) : tex_of(f->tr_f1);
-	if (!prev_tex)
-		prev_tex = tex_of(f->tr_f1);
-	if (!draw_pass(f, f->tr_f2, w, h, tex_of(f->tr_f1), prev_tex, "Temporal", &dm, &dm.zero))
-		goto fail;
-
-	/* Echange ping-pong O(1) : tr_prev contient desormais le masque stabilise */
-	gs_texrender_t *tmp = f->tr_prev;
-	f->tr_prev = f->tr_f2;
-	f->tr_f2 = tmp;
-	f->has_prev = true;
-	f->prev_w = w;
-	f->prev_h = h;
-
-	/* Passe finale (a l'ecran) */
-	apply_params(f, &dm.texel, &dm.texel_full, &dm.zero);
-	gs_effect_set_texture(f->p_image, full);
-	gs_effect_set_texture(f->p_mask, tex_of(f->tr_prev));
-	gs_blend_state_push();
-	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
-	while (gs_effect_loop(f->effect, "Final"))
-		gs_draw_sprite(full, 0, w, h);
-	gs_blend_state_pop();
-	return;
-
-fail:
-	f->has_prev = false;
-	obs_source_skip_video_filter(f->source);
 }
 
-static struct obs_source_info outline_filter_info = {
-	.id = "valorant_outline_smooth",
+struct obs_source_info color_enhancement_filter = {
+	.id = "color_enhancement_filter",
 	.type = OBS_SOURCE_TYPE_FILTER,
 	.output_flags = OBS_SOURCE_VIDEO,
-	.get_name = of_get_name,
-	.create = of_create,
-	.destroy = of_destroy,
-	.update = of_update,
-	.get_defaults = of_defaults,
-	.get_properties = of_properties,
-	.video_render = of_render,
+	.get_name = color_filter_get_name,
+	.create = color_filter_create,
+	.destroy = color_filter_destroy,
+	.get_defaults = color_filter_get_defaults,
+	.get_properties = color_filter_get_properties,
+	.update = color_filter_update,
+	.video_tick = color_filter_video_tick,
+	.video_render = color_filter_video_render,
 };
 
 bool obs_module_load(void)
 {
-	obs_register_source(&outline_filter_info);
-	blog(LOG_INFO, "[outline-smooth] v13 charge");
+	obs_register_source(&color_enhancement_filter);
 	return true;
+}
+
+void obs_module_unload(void)
+{
 }
