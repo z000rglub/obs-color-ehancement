@@ -920,6 +920,9 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 		return;
 	filter->last_capture_ns = now_ns;
 
+	if (src_w == 0 || src_h == 0)
+		return;
+
 	uint32_t out_w = (uint32_t)filter->output_width;
 	uint32_t out_h = (uint32_t)filter->output_height;
 	if (out_w == 0 || out_h == 0)
@@ -936,6 +939,11 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 	}
 
 	gs_texrender_reset(filter->texrender);
+	gs_blend_state_push();
+	gs_reset_blend_state();
+	gs_matrix_push();
+	gs_projection_push();
+
 	if (gs_texrender_begin(filter->texrender, out_w, out_h)) {
 		struct vec4 clear_color = {0};
 		gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
@@ -946,6 +954,7 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 		gs_texture_t *tex = gs_texrender_get_texture(filter->texrender);
 		if (tex && filter->stagesurface) {
 			gs_stage_texture(filter->stagesurface, tex);
+			gs_flush();
 			uint8_t *mapped_data = NULL;
 			uint32_t linesize = 0;
 			if (gs_stagesurface_map(filter->stagesurface,
@@ -974,6 +983,10 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 			}
 		}
 	}
+
+	gs_projection_pop();
+	gs_matrix_pop();
+	gs_blend_state_pop();
 }
 
 struct obs_source_info color_enhancement_filter = {
