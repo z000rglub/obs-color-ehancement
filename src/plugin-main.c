@@ -1,7 +1,7 @@
 /*
  * Reconstructed OBS Studio Plugin: obs-color-filter.dll
  * Filter ID: "color_enhancement_filter"
- * Display Name: "Ultra-low Latency Color Enhancement"
+ * Display Name: "Ultra-low Latency Color zOrg"
  *
  * Reconstructed from x86_64 PE binary (Ghidra 12.2 / REA) + OBS Studio SDK.
  * Includes:
