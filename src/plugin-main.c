@@ -1,13 +1,14 @@
 /*
- * Reconstructed OBS Studio Plugin: obs-color-filter.dll (V11)
+ * Reconstructed OBS Studio Plugin: obs-color-filter.dll (V12)
  * Filter ID: "color_enhancement_filter"
  * Display Name: "Ultra-low Latency Color Enhancement"
  *
- * V11 optimizations over V10:
- *   - Triple-buffered staging ring (3 surfaces) to cycle staging copies
- *   - Safe public libobs API calls only (no private D3D11 texture helper)
- *   - Preserves V10 WIC reuse, BGR buffer reuse, sequential JPEG order,
- *     all resolutions, and raw 1400-byte UDP MJPEG stream
+ * V12 optimizations over V11:
+ *   - Cached shader parameter handles (no per-frame name lookups)
+ *   - Reused JPEG output buffer & WIC encoder/stream allocation churn reduction
+ *   - Elevated sender thread priority on Windows to reduce scheduling jitter
+ *   - Triple-buffered staging ring (3 surfaces), sequential JPEG order,
+ *     all resolutions, and raw 1400-byte UDP MJPEG stream preserved
  */
 
 #include <obs-module.h>
@@ -173,6 +174,22 @@ static const char *COLOR_ENHANCE_EFFECT_SRC =
 	"    }\n"
 	"}\n";
 
+struct shader_param_cache {
+	gs_eparam_t *texel_size;
+	gs_eparam_t *uv_scale;
+	gs_eparam_t *uv_offset;
+	gs_eparam_t *enable_color_enhancement;
+	gs_eparam_t *enhancement_strength;
+	gs_eparam_t *reduce_bg_colors;
+	gs_eparam_t *adaptive_enhancement;
+	gs_eparam_t *enhance_yellow;
+	gs_eparam_t *enhance_purple;
+	gs_eparam_t *enhance_red;
+	gs_eparam_t *shadow_rejection;
+	gs_eparam_t *contrast_crush;
+	gs_eparam_t *enable_thickening;
+};
+
 /* Raw MJPEG byte stream over UDP: no private packet header. */
 struct color_enhancement_filter_data {
 	obs_source_t *context;
@@ -232,6 +249,7 @@ struct color_enhancement_filter_data {
 
 	/* GPU / Render resources (triple-buffered staging ring) */
 	gs_effect_t *effect;
+	struct shader_param_cache params;
 	gs_texrender_t *texrender;
 	gs_stagesurf_t *stagesurfaces[STAGING_RING_SIZE];
 	uint32_t stage_width;
@@ -263,6 +281,38 @@ static void jpeg_write_cb(void *context, void *data, int size)
 	ctx->size += (size_t)size;
 }
 #endif
+
+static void cache_shader_params(struct color_enhancement_filter_data *filter)
+{
+	if (!filter->effect)
+		return;
+	filter->params.texel_size =
+		gs_effect_get_param_by_name(filter->effect, "texel_size");
+	filter->params.uv_scale =
+		gs_effect_get_param_by_name(filter->effect, "uv_scale");
+	filter->params.uv_offset =
+		gs_effect_get_param_by_name(filter->effect, "uv_offset");
+	filter->params.enable_color_enhancement = gs_effect_get_param_by_name(
+		filter->effect, "enable_color_enhancement");
+	filter->params.enhancement_strength = gs_effect_get_param_by_name(
+		filter->effect, "enhancement_strength");
+	filter->params.reduce_bg_colors =
+		gs_effect_get_param_by_name(filter->effect, "reduce_bg_colors");
+	filter->params.adaptive_enhancement = gs_effect_get_param_by_name(
+		filter->effect, "adaptive_enhancement");
+	filter->params.enhance_yellow =
+		gs_effect_get_param_by_name(filter->effect, "enhance_yellow");
+	filter->params.enhance_purple =
+		gs_effect_get_param_by_name(filter->effect, "enhance_purple");
+	filter->params.enhance_red =
+		gs_effect_get_param_by_name(filter->effect, "enhance_red");
+	filter->params.shadow_rejection =
+		gs_effect_get_param_by_name(filter->effect, "shadow_rejection");
+	filter->params.contrast_crush =
+		gs_effect_get_param_by_name(filter->effect, "contrast_crush");
+	filter->params.enable_thickening =
+		gs_effect_get_param_by_name(filter->effect, "enable_thickening");
+}
 
 static bool send_udp_frame(struct color_enhancement_filter_data *filter,
 			   const uint8_t *payload, size_t payload_len)
@@ -334,7 +384,7 @@ static bool encode_jpeg_wic(IWICImagingFactory *factory,
 			    const uint8_t *rgba, int width, int height,
 			    int quality, uint8_t **bgr_buffer,
 			    size_t *bgr_capacity, uint8_t **out_buf,
-			    size_t *out_size)
+			    size_t *out_cap, size_t *out_size)
 {
 	IStream *stream = NULL;
 	IWICBitmapEncoder *encoder = NULL;
@@ -343,10 +393,9 @@ static bool encode_jpeg_wic(IWICImagingFactory *factory,
 	bool ok = false;
 
 	if (!factory || !rgba || !bgr_buffer || !bgr_capacity ||
-	    !out_buf || !out_size || width <= 0 || height <= 0)
+	    !out_buf || !out_cap || !out_size || width <= 0 || height <= 0)
 		return false;
 
-	*out_buf = NULL;
 	*out_size = 0;
 	if (quality < 1) quality = 1;
 	if (quality > 100) quality = 100;
@@ -444,17 +493,21 @@ static bool encode_jpeg_wic(IWICImagingFactory *factory,
 		goto cleanup;
 
 	size_t jpeg_size = (size_t)logical_size;
-	uint8_t *jpeg = malloc(jpeg_size);
-	if (jpeg) {
-		memcpy(jpeg, ptr, jpeg_size);
-		/* Guard the transport against non-JPEG output or a truncated stream. */
-		if (jpeg[0] == 0xFF && jpeg[1] == 0xD8 &&
-		    jpeg[jpeg_size - 2] == 0xFF && jpeg[jpeg_size - 1] == 0xD9) {
-			*out_buf = jpeg;
+	const uint8_t *raw_jpeg = (const uint8_t *)ptr;
+	/* Guard the transport against non-JPEG output or a truncated stream. */
+	if (raw_jpeg[0] == 0xFF && raw_jpeg[1] == 0xD8 &&
+	    raw_jpeg[jpeg_size - 2] == 0xFF && raw_jpeg[jpeg_size - 1] == 0xD9) {
+		if (jpeg_size > *out_cap) {
+			uint8_t *grown = realloc(*out_buf, jpeg_size);
+			if (grown) {
+				*out_buf = grown;
+				*out_cap = jpeg_size;
+			}
+		}
+		if (*out_buf && *out_cap >= jpeg_size) {
+			memcpy(*out_buf, raw_jpeg, jpeg_size);
 			*out_size = jpeg_size;
 			ok = true;
-		} else {
-			free(jpeg);
 		}
 	}
 	GlobalUnlock(hmem);
@@ -479,8 +532,11 @@ static void *network_sender_thread(void *arg)
 	size_t local_cap = 0;
 
 #ifdef _WIN32
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 	uint8_t *bgr_buffer = NULL;
 	size_t bgr_capacity = 0;
+	uint8_t *jpeg_out_buf = NULL;
+	size_t jpeg_out_cap = 0;
 	IWICImagingFactory *wic_factory = NULL;
 	HRESULT com_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
 	bool com_initialized = SUCCEEDED(com_hr);
@@ -530,13 +586,12 @@ static void *network_sender_thread(void *arg)
 		pthread_mutex_unlock(&filter->frame_mutex);
 
 #ifdef _WIN32
-		uint8_t *jpeg_buf = NULL;
 		size_t jpeg_size = 0;
 		if (encode_jpeg_wic(wic_factory, local_buf, w, h, quality,
-				    &bgr_buffer, &bgr_capacity, &jpeg_buf,
+				    &bgr_buffer, &bgr_capacity,
+				    &jpeg_out_buf, &jpeg_out_cap,
 				    &jpeg_size) && jpeg_size > 0) {
-			send_udp_frame(filter, jpeg_buf, jpeg_size);
-			free(jpeg_buf);
+			send_udp_frame(filter, jpeg_out_buf, jpeg_size);
 		}
 #elif defined(USE_STB_IMAGE_WRITE)
 		struct jpeg_mem_ctx jpeg = {0};
@@ -557,6 +612,7 @@ static void *network_sender_thread(void *arg)
 	free(local_buf);
 #ifdef _WIN32
 	free(bgr_buffer);
+	free(jpeg_out_buf);
 	if (wic_factory)
 		wic_factory->lpVtbl->Release(wic_factory);
 	if (com_initialized)
@@ -816,6 +872,8 @@ static void *color_filter_create(obs_data_t *settings, obs_source_t *context)
 		blog(LOG_ERROR, "[color-filter] effect compile error: %s",
 		     err ? err : "unknown");
 		bfree(err);
+	} else {
+		cache_shader_params(filter);
 	}
 	filter->texrender = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	obs_leave_graphics();
@@ -995,45 +1053,42 @@ static void set_effect_params(struct color_enhancement_filter_data *filter,
 	uv_offset.x = (1.0f - uv_scale.x) * 0.5f;
 	uv_offset.y = (1.0f - uv_scale.y) * 0.5f;
 
-	gs_effect_set_vec2(gs_effect_get_param_by_name(filter->effect, "texel_size"),
-			   &texel);
-	gs_effect_set_vec2(gs_effect_get_param_by_name(filter->effect, "uv_scale"),
-			   &uv_scale);
-	gs_effect_set_vec2(gs_effect_get_param_by_name(filter->effect, "uv_offset"),
-			   &uv_offset);
-	gs_effect_set_bool(
-		gs_effect_get_param_by_name(filter->effect,
-					    "enable_color_enhancement"),
-		filter->enable_color_enhancement);
-	gs_effect_set_float(
-		gs_effect_get_param_by_name(filter->effect,
-					    "enhancement_strength"),
-		filter->enhancement_strength);
-	gs_effect_set_bool(
-		gs_effect_get_param_by_name(filter->effect, "reduce_bg_colors"),
-		filter->reduce_bg_colors);
-	gs_effect_set_bool(
-		gs_effect_get_param_by_name(filter->effect,
-					    "adaptive_enhancement"),
-		filter->adaptive_enhancement);
-	gs_effect_set_bool(
-		gs_effect_get_param_by_name(filter->effect, "enhance_yellow"),
-		filter->enhance_yellow);
-	gs_effect_set_bool(
-		gs_effect_get_param_by_name(filter->effect, "enhance_purple"),
-		filter->enhance_purple);
-	gs_effect_set_bool(
-		gs_effect_get_param_by_name(filter->effect, "enhance_red"),
-		filter->enhance_red);
-	gs_effect_set_float(
-		gs_effect_get_param_by_name(filter->effect, "shadow_rejection"),
-		filter->shadow_rejection);
-	gs_effect_set_float(
-		gs_effect_get_param_by_name(filter->effect, "contrast_crush"),
-		filter->contrast_crush);
-	gs_effect_set_bool(
-		gs_effect_get_param_by_name(filter->effect, "enable_thickening"),
-		filter->enable_thickening);
+	if (filter->params.texel_size)
+		gs_effect_set_vec2(filter->params.texel_size, &texel);
+	if (filter->params.uv_scale)
+		gs_effect_set_vec2(filter->params.uv_scale, &uv_scale);
+	if (filter->params.uv_offset)
+		gs_effect_set_vec2(filter->params.uv_offset, &uv_offset);
+	if (filter->params.enable_color_enhancement)
+		gs_effect_set_bool(filter->params.enable_color_enhancement,
+				   filter->enable_color_enhancement);
+	if (filter->params.enhancement_strength)
+		gs_effect_set_float(filter->params.enhancement_strength,
+				    filter->enhancement_strength);
+	if (filter->params.reduce_bg_colors)
+		gs_effect_set_bool(filter->params.reduce_bg_colors,
+				   filter->reduce_bg_colors);
+	if (filter->params.adaptive_enhancement)
+		gs_effect_set_bool(filter->params.adaptive_enhancement,
+				   filter->adaptive_enhancement);
+	if (filter->params.enhance_yellow)
+		gs_effect_set_bool(filter->params.enhance_yellow,
+				   filter->enhance_yellow);
+	if (filter->params.enhance_purple)
+		gs_effect_set_bool(filter->params.enhance_purple,
+				   filter->enhance_purple);
+	if (filter->params.enhance_red)
+		gs_effect_set_bool(filter->params.enhance_red,
+				   filter->enhance_red);
+	if (filter->params.shadow_rejection)
+		gs_effect_set_float(filter->params.shadow_rejection,
+				    filter->shadow_rejection);
+	if (filter->params.contrast_crush)
+		gs_effect_set_float(filter->params.contrast_crush,
+				    filter->contrast_crush);
+	if (filter->params.enable_thickening)
+		gs_effect_set_bool(filter->params.enable_thickening,
+				   filter->enable_thickening);
 }
 
 static void color_filter_video_render(void *data, gs_effect_t *effect)
@@ -1070,8 +1125,6 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 	if (out_w == 0 || out_h == 0)
 		return;
 
-	ensure_staging_ring(filter, out_w, out_h);
-
 	uint64_t now_ns = os_gettime_ns();
 	uint64_t min_interval_ns =
 		(filter->max_fps > 0) ? (1000000000ULL / (uint64_t)filter->max_fps)
@@ -1079,6 +1132,8 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 	if (now_ns - filter->last_capture_ns < min_interval_ns)
 		return;
 	filter->last_capture_ns = now_ns;
+
+	ensure_staging_ring(filter, out_w, out_h);
 
 	gs_texrender_reset(filter->texrender);
 	gs_blend_state_push();
