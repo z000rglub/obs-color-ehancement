@@ -30,9 +30,11 @@
 #include <ws2tcpip.h>
 #include <wincodec.h>
 #include <objbase.h>
+#include <oleauto.h>
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -43,6 +45,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +54,12 @@ OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-color-filter", "en-US")
 
 #define UDP_MAX_PAYLOAD 1400
+
+#if defined(_WIN32)
+#define UDP_SOCKET_INVALID INVALID_SOCKET
+#else
+#define UDP_SOCKET_INVALID (-1)
+#endif
 
 /*
  * Embedded OBS Effect Shader
@@ -218,12 +227,14 @@ struct color_enhancement_filter_data {
 
 	/* Latest-frame-wins buffer for ultra-low-latency UDP thread */
 	pthread_t network_thread;
+	bool network_thread_started;
 	pthread_mutex_t frame_mutex;
 	pthread_cond_t frame_cond;
 	bool thread_running;
 	bool has_new_frame;
 	uint8_t *frame_buffer;
-	size_t frame_buffer_size;
+	size_t frame_buffer_size; /* allocated capacity */
+	size_t frame_data_size;   /* bytes belonging to the current frame */
 	int frame_width;
 	int frame_height;
 	uint32_t frame_counter;
@@ -262,154 +273,210 @@ static void jpeg_write_cb(void *context, void *data, int size)
 }
 #endif
 
-static void send_udp_frame(struct color_enhancement_filter_data *filter,
-			   const uint8_t *payload, size_t payload_len,
-			   uint32_t frame_id)
+static bool send_udp_frame(struct color_enhancement_filter_data *filter,
+                           const uint8_t *payload, size_t payload_len,
+                           uint32_t frame_id)
 {
-	struct sockaddr_in addr;
-	pthread_mutex_lock(&filter->mutex);
-	addr = filter->target_addr;
-	int port = filter->target_port;
-	pthread_mutex_unlock(&filter->mutex);
+    struct sockaddr_in addr;
+    pthread_mutex_lock(&filter->mutex);
+    addr = filter->target_addr;
+    int port = filter->target_port;
+    pthread_mutex_unlock(&filter->mutex);
 
-	if (port <= 0 || addr.sin_addr.s_addr == 0)
-		return;
+    if (!payload || payload_len == 0 || port <= 0 || addr.sin_addr.s_addr == 0)
+        return false;
+#ifdef _WIN32
+    if (filter->udp_socket == INVALID_SOCKET)
+        return false;
+#else
+    if (filter->udp_socket < 0)
+        return false;
+#endif
 
-	uint16_t total_chunks =
-		(uint16_t)((payload_len + UDP_MAX_PAYLOAD - 1) / UDP_MAX_PAYLOAD);
-	uint8_t packet[sizeof(struct udp_packet_header) + UDP_MAX_PAYLOAD];
+    size_t chunk_count = (payload_len + UDP_MAX_PAYLOAD - 1) / UDP_MAX_PAYLOAD;
+    if (chunk_count == 0 || chunk_count > UINT16_MAX)
+        return false;
 
-	for (uint16_t i = 0; i < total_chunks; i++) {
-		size_t offset = (size_t)i * UDP_MAX_PAYLOAD;
-		size_t chunk_len = payload_len - offset;
-		if (chunk_len > UDP_MAX_PAYLOAD)
-			chunk_len = UDP_MAX_PAYLOAD;
+    uint16_t total_chunks = (uint16_t)chunk_count;
+    uint8_t packet[sizeof(struct udp_packet_header) + UDP_MAX_PAYLOAD];
 
-		struct udp_packet_header hdr;
-		hdr.frame_id = frame_id;
-		hdr.chunk_index = i;
-		hdr.total_chunks = total_chunks;
-		hdr.payload_size = (uint32_t)chunk_len;
+    for (uint16_t i = 0; i < total_chunks; i++) {
+        size_t offset = (size_t)i * UDP_MAX_PAYLOAD;
+        size_t chunk_len = payload_len - offset;
+        if (chunk_len > UDP_MAX_PAYLOAD)
+            chunk_len = UDP_MAX_PAYLOAD;
 
-		memcpy(packet, &hdr, sizeof(hdr));
-		memcpy(packet + sizeof(hdr), payload + offset, chunk_len);
+        struct udp_packet_header hdr = {0};
+        hdr.frame_id = frame_id;
+        hdr.chunk_index = i;
+        hdr.total_chunks = total_chunks;
+        hdr.payload_size = (uint32_t)chunk_len;
 
-		sendto(filter->udp_socket, (const char *)packet,
-		       (int)(sizeof(hdr) + chunk_len), 0,
-		       (const struct sockaddr *)&addr, sizeof(addr));
-	}
+        memcpy(packet, &hdr, sizeof(hdr));
+        memcpy(packet + sizeof(hdr), payload + offset, chunk_len);
+
+        int packet_len = (int)(sizeof(hdr) + chunk_len);
+#ifdef _WIN32
+        int sent = sendto(filter->udp_socket, (const char *)packet, packet_len, 0,
+                          (const struct sockaddr *)&addr, sizeof(addr));
+        if (sent == SOCKET_ERROR || sent != packet_len) {
+            blog(LOG_DEBUG, "[color-filter] UDP frame %u aborted at chunk %u/%u (WSA %d)",
+                 frame_id, (unsigned)i, (unsigned)total_chunks, WSAGetLastError());
+            return false;
+        }
+#else
+        ssize_t sent = sendto(filter->udp_socket, packet, (size_t)packet_len, 0,
+                              (const struct sockaddr *)&addr, sizeof(addr));
+        if (sent < 0 || sent != (ssize_t)packet_len) {
+            blog(LOG_DEBUG, "[color-filter] UDP frame %u aborted at chunk %u/%u",
+                 frame_id, (unsigned)i, (unsigned)total_chunks);
+            return false;
+        }
+#endif
+    }
+    return true;
 }
 
 #ifdef _WIN32
 static bool encode_jpeg_wic(const uint8_t *rgba, int width, int height,
-			    int quality, uint8_t **out_buf, size_t *out_size)
+                            int quality, uint8_t **out_buf, size_t *out_size)
 {
-	IWICImagingFactory *factory = NULL;
-	IStream *stream = NULL;
-	IWICBitmapEncoder *encoder = NULL;
-	IWICBitmapFrameEncode *frame = NULL;
-	IPropertyBag2 *props = NULL;
-	bool ok = false;
+    IWICImagingFactory *factory = NULL;
+    IStream *stream = NULL;
+    IWICBitmapEncoder *encoder = NULL;
+    IWICBitmapFrameEncode *frame = NULL;
+    IPropertyBag2 *props = NULL;
+    bool ok = false;
 
-	if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL,
-				  CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
-				  (void **)&factory)))
-		return false;
+    if (!rgba || !out_buf || !out_size || width <= 0 || height <= 0)
+        return false;
 
-	if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stream)))
-		goto cleanup;
+    *out_buf = NULL;
+    *out_size = 0;
+    if (quality < 1) quality = 1;
+    if (quality > 100) quality = 100;
 
-	if (FAILED(factory->lpVtbl->CreateEncoder(
-		    factory, &GUID_ContainerFormatJpeg, NULL, &encoder)))
-		goto cleanup;
+    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL,
+                                CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
+                                (void **)&factory)))
+        return false;
 
-	if (FAILED(encoder->lpVtbl->Initialize(encoder, stream,
-					       WICBitmapEncoderNoCache)))
-		goto cleanup;
+    if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stream)))
+        goto cleanup;
 
-	if (FAILED(encoder->lpVtbl->CreateNewFrame(encoder, &frame, &props)))
-		goto cleanup;
+    if (FAILED(factory->lpVtbl->CreateEncoder(
+                factory, &GUID_ContainerFormatJpeg, NULL, &encoder)))
+        goto cleanup;
 
-	if (props) {
-		PROPBAG2 opt = {0};
-		opt.pstrName = L"ImageQuality";
-		VARIANT var;
-		VariantInit(&var);
-		var.vt = VT_R4;
-		var.fltVal = (float)quality / 100.0f;
-		if (var.fltVal < 0.01f)
-			var.fltVal = 0.01f;
-		if (var.fltVal > 1.0f)
-			var.fltVal = 1.0f;
-		props->lpVtbl->Write(props, 1, &opt, &var);
-	}
+    if (FAILED(encoder->lpVtbl->Initialize(encoder, stream,
+                                          WICBitmapEncoderNoCache)))
+        goto cleanup;
 
-	if (FAILED(frame->lpVtbl->Initialize(frame, props)))
-		goto cleanup;
+    if (FAILED(encoder->lpVtbl->CreateNewFrame(encoder, &frame, &props)))
+        goto cleanup;
 
-	if (FAILED(frame->lpVtbl->SetSize(frame, (UINT)width, (UINT)height)))
-		goto cleanup;
+    if (props) {
+        PROPBAG2 opt = {0};
+        opt.pstrName = L"ImageQuality";
+        VARIANT var;
+        VariantInit(&var);
+        var.vt = VT_R4;
+        var.fltVal = (float)quality / 100.0f;
+        props->lpVtbl->Write(props, 1, &opt, &var);
+        VariantClear(&var);
+    }
 
-	WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
-	if (FAILED(frame->lpVtbl->SetPixelFormat(frame, &fmt)))
-		goto cleanup;
+    if (FAILED(frame->lpVtbl->Initialize(frame, props)))
+        goto cleanup;
+    if (FAILED(frame->lpVtbl->SetSize(frame, (UINT)width, (UINT)height)))
+        goto cleanup;
 
-	UINT stride = (UINT)width * 3;
-	size_t bgr_size = (size_t)stride * (size_t)height;
-	uint8_t *bgr = malloc(bgr_size);
-	if (!bgr)
-		goto cleanup;
+    WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+    if (FAILED(frame->lpVtbl->SetPixelFormat(frame, &fmt)))
+        goto cleanup;
+    /* SetPixelFormat is an in/out parameter: never feed BGR bytes to a
+       different negotiated format. The Windows JPEG encoder supports BGR. */
+    if (!IsEqualGUID(&fmt, &GUID_WICPixelFormat24bppBGR))
+        goto cleanup;
 
-	for (int y = 0; y < height; y++) {
-		const uint8_t *src = rgba + (size_t)y * (size_t)width * 4;
-		uint8_t *dst = bgr + (size_t)y * (size_t)stride;
-		for (int x = 0; x < width; x++) {
-			dst[x * 3 + 0] = src[x * 4 + 2]; /* B */
-			dst[x * 3 + 1] = src[x * 4 + 1]; /* G */
-			dst[x * 3 + 2] = src[x * 4 + 0]; /* R */
-		}
-	}
+    if ((size_t)width > SIZE_MAX / 3 ||
+        (size_t)height > SIZE_MAX / ((size_t)width * 3))
+        goto cleanup;
 
-	HRESULT hr_write = frame->lpVtbl->WritePixels(
-		frame, (UINT)height, stride, (UINT)bgr_size, (BYTE *)bgr);
-	free(bgr);
-	if (FAILED(hr_write))
-		goto cleanup;
+    UINT stride = (UINT)width * 3;
+    size_t bgr_size = (size_t)stride * (size_t)height;
+    if (bgr_size > UINT_MAX)
+        goto cleanup;
 
-	if (FAILED(frame->lpVtbl->Commit(frame)))
-		goto cleanup;
+    uint8_t *bgr = malloc(bgr_size);
+    if (!bgr)
+        goto cleanup;
 
-	if (FAILED(encoder->lpVtbl->Commit(encoder)))
-		goto cleanup;
+    for (int y = 0; y < height; y++) {
+        const uint8_t *src = rgba + (size_t)y * (size_t)width * 4;
+        uint8_t *dst = bgr + (size_t)y * (size_t)stride;
+        for (int x = 0; x < width; x++) {
+            dst[x * 3 + 0] = src[x * 4 + 2];
+            dst[x * 3 + 1] = src[x * 4 + 1];
+            dst[x * 3 + 2] = src[x * 4 + 0];
+        }
+    }
 
-	HGLOBAL hmem = NULL;
-	if (SUCCEEDED(GetHGlobalFromStream(stream, &hmem)) && hmem) {
-		SIZE_T sz = GlobalSize(hmem);
-		void *ptr = GlobalLock(hmem);
-		if (ptr && sz > 0) {
-			*out_buf = malloc(sz);
-			if (*out_buf) {
-				memcpy(*out_buf, ptr, sz);
-				*out_size = (size_t)sz;
-				ok = true;
-			}
-		}
-		if (ptr)
-			GlobalUnlock(hmem);
-	}
+    HRESULT hr_write = frame->lpVtbl->WritePixels(
+        frame, (UINT)height, stride, (UINT)bgr_size, (BYTE *)bgr);
+    free(bgr);
+    if (FAILED(hr_write))
+        goto cleanup;
+    if (FAILED(frame->lpVtbl->Commit(frame)))
+        goto cleanup;
+    if (FAILED(encoder->lpVtbl->Commit(encoder)))
+        goto cleanup;
+
+    /* GlobalSize() reports the HGLOBAL allocation size (rounded by the
+       allocator), not necessarily the logical JPEG stream length. */
+    STATSTG stat = {0};
+    if (FAILED(stream->lpVtbl->Stat(stream, &stat, STATFLAG_NONAME)))
+        goto cleanup;
+    ULONGLONG logical_size = stat.cbSize.QuadPart;
+    if (logical_size < 4 || logical_size > (ULONGLONG)SIZE_MAX)
+        goto cleanup;
+
+    HGLOBAL hmem = NULL;
+    if (FAILED(GetHGlobalFromStream(stream, &hmem)) || !hmem)
+        goto cleanup;
+
+    void *ptr = GlobalLock(hmem);
+    if (!ptr)
+        goto cleanup;
+
+    size_t jpeg_size = (size_t)logical_size;
+    uint8_t *jpeg = malloc(jpeg_size);
+    if (jpeg) {
+        memcpy(jpeg, ptr, jpeg_size);
+        /* Guard the transport against non-JPEG output or a truncated stream. */
+        if (jpeg[0] == 0xFF && jpeg[1] == 0xD8 &&
+            jpeg[jpeg_size - 2] == 0xFF && jpeg[jpeg_size - 1] == 0xD9) {
+            *out_buf = jpeg;
+            *out_size = jpeg_size;
+            ok = true;
+        } else {
+            free(jpeg);
+        }
+    }
+    GlobalUnlock(hmem);
 
 cleanup:
-	if (props)
-		props->lpVtbl->Release(props);
-	if (frame)
-		frame->lpVtbl->Release(frame);
-	if (encoder)
-		encoder->lpVtbl->Release(encoder);
-	if (stream)
-		stream->lpVtbl->Release(stream);
-	if (factory)
-		factory->lpVtbl->Release(factory);
-	return ok;
+    if (props)
+        props->lpVtbl->Release(props);
+    if (frame)
+        frame->lpVtbl->Release(frame);
+    if (encoder)
+        encoder->lpVtbl->Release(encoder);
+    if (stream)
+        stream->lpVtbl->Release(stream);
+    if (factory)
+        factory->lpVtbl->Release(factory);
+    return ok;
 }
 #endif
 
@@ -420,7 +487,8 @@ static void *network_sender_thread(void *arg)
 	size_t local_cap = 0;
 
 #ifdef _WIN32
-	CoInitializeEx(NULL, COINIT_MULTITHREADED);
+	HRESULT com_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+	bool com_initialized = SUCCEEDED(com_hr);
 #endif
 
 	while (true) {
@@ -434,11 +502,17 @@ static void *network_sender_thread(void *arg)
 			break;
 		}
 
-		size_t size = filter->frame_buffer_size;
+		size_t size = filter->frame_data_size;
 		int w = filter->frame_width;
 		int h = filter->frame_height;
 		uint32_t frame_id = filter->frame_counter;
 		int quality = filter->jpeg_quality;
+
+		if (size == 0 || w <= 0 || h <= 0) {
+			filter->has_new_frame = false;
+			pthread_mutex_unlock(&filter->frame_mutex);
+			continue;
+		}
 
 		if (size > local_cap) {
 			uint8_t *nb = realloc(local_buf, size);
@@ -458,8 +532,7 @@ static void *network_sender_thread(void *arg)
 		uint8_t *jpeg_buf = NULL;
 		size_t jpeg_size = 0;
 		if (encode_jpeg_wic(local_buf, w, h, quality, &jpeg_buf,
-				    &jpeg_size) &&
-		    jpeg_size > 0) {
+				    &jpeg_size) && jpeg_size > 0) {
 			send_udp_frame(filter, jpeg_buf, jpeg_size, frame_id);
 			free(jpeg_buf);
 		}
@@ -475,13 +548,15 @@ static void *network_sender_thread(void *arg)
 		UNUSED_PARAMETER(w);
 		UNUSED_PARAMETER(h);
 		UNUSED_PARAMETER(quality);
-		send_udp_frame(filter, local_buf, size, frame_id);
+		UNUSED_PARAMETER(size);
+		UNUSED_PARAMETER(frame_id);
 #endif
 	}
 
 	free(local_buf);
 #ifdef _WIN32
-	CoUninitialize();
+	if (com_initialized)
+		CoUninitialize();
 #endif
 	return NULL;
 }
@@ -550,8 +625,10 @@ static void color_filter_update(void *data, obs_data_t *settings)
 		filter->target_ip[0] = '\0';
 	}
 
-	filter->target_port = (int)obs_data_get_int(settings, "target_port");
+	int configured_port = (int)obs_data_get_int(settings, "target_port");
+	pthread_mutex_lock(&filter->frame_mutex);
 	filter->jpeg_quality = (int)obs_data_get_int(settings, "jpeg_quality");
+	pthread_mutex_unlock(&filter->frame_mutex);
 	filter->max_fps = (int)obs_data_get_int(settings, "max_fps");
 
 	int fov = (int)obs_data_get_int(settings, "fov_crop");
@@ -601,6 +678,7 @@ static void color_filter_update(void *data, obs_data_t *settings)
 	parse_output_resolution(res, &w, &h);
 
 	pthread_mutex_lock(&filter->mutex);
+	filter->target_port = configured_port;
 	filter->output_width = w;
 	filter->output_height = h;
 	filter->pending_width = w;
@@ -681,8 +759,13 @@ static void *color_filter_create(obs_data_t *settings, obs_source_t *context)
 	obs_leave_graphics();
 
 	filter->thread_running = true;
-	pthread_create(&filter->network_thread, NULL, network_sender_thread,
-		       filter);
+	if (pthread_create(&filter->network_thread, NULL, network_sender_thread,
+			   filter) == 0) {
+		filter->network_thread_started = true;
+	} else {
+		filter->thread_running = false;
+		blog(LOG_ERROR, "[color-filter] failed to start UDP sender thread");
+	}
 
 	color_filter_update(filter, settings);
 	return filter;
@@ -698,7 +781,8 @@ static void color_filter_destroy(void *data)
 	filter->thread_running = false;
 	pthread_cond_signal(&filter->frame_cond);
 	pthread_mutex_unlock(&filter->frame_mutex);
-	pthread_join(filter->network_thread, NULL);
+	if (filter->network_thread_started)
+		pthread_join(filter->network_thread, NULL);
 
 #ifdef _WIN32
 	if (filter->udp_socket != INVALID_SOCKET) {
@@ -923,8 +1007,10 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 	if (src_w == 0 || src_h == 0)
 		return;
 
+	pthread_mutex_lock(&filter->mutex);
 	uint32_t out_w = (uint32_t)filter->output_width;
 	uint32_t out_h = (uint32_t)filter->output_height;
+	pthread_mutex_unlock(&filter->mutex);
 	if (out_w == 0 || out_h == 0)
 		return;
 
@@ -962,21 +1048,26 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 				size_t needed = (size_t)out_w * out_h * 4;
 				pthread_mutex_lock(&filter->frame_mutex);
 				if (needed > filter->frame_buffer_size) {
-					filter->frame_buffer = brealloc(
-						filter->frame_buffer, needed);
-					filter->frame_buffer_size = needed;
+					uint8_t *new_buffer = brealloc(filter->frame_buffer, needed);
+					if (new_buffer) {
+						filter->frame_buffer = new_buffer;
+						filter->frame_buffer_size = needed;
+					}
 				}
-				for (uint32_t y = 0; y < out_h; y++) {
-					memcpy(filter->frame_buffer +
-						       (size_t)y * out_w * 4,
-					       mapped_data + (size_t)y * linesize,
-					       (size_t)out_w * 4);
+				if (filter->frame_buffer && filter->frame_buffer_size >= needed) {
+					for (uint32_t y = 0; y < out_h; y++) {
+						memcpy(filter->frame_buffer +
+							       (size_t)y * out_w * 4,
+						       mapped_data + (size_t)y * linesize,
+						       (size_t)out_w * 4);
+					}
+					filter->frame_data_size = needed;
+					filter->frame_width = (int)out_w;
+					filter->frame_height = (int)out_h;
+					filter->frame_counter++;
+					filter->has_new_frame = true;
+					pthread_cond_signal(&filter->frame_cond);
 				}
-				filter->frame_width = (int)out_w;
-				filter->frame_height = (int)out_h;
-				filter->frame_counter++;
-				filter->has_new_frame = true;
-				pthread_cond_signal(&filter->frame_cond);
 				pthread_mutex_unlock(&filter->frame_mutex);
 
 				gs_stagesurface_unmap(filter->stagesurface);
