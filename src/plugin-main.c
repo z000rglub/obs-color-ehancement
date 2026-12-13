@@ -9,7 +9,7 @@
  *   - Embedded OBS GPU shader (.effect) for crop/zoom, target color enhancement,
  *     shadow rejection, contrast crush, and outline thickening (dilation)
  *   - GPU-to-CPU staging (gs_texrender + gs_stagesurface) with FPS pacing
- *   - Ultra-low-latency UDP sender thread (latest-frame-wins, MTU-safe chunking)
+ *   - Ultra-low-latency raw MJPEG UDP sender (latest-frame-wins, MTU-safe byte-stream chunks)
  *
  * Optional: Define USE_STB_IMAGE_WRITE and place stb_image_write.h in the
  * include path to enable built-in JPEG encoding.
@@ -44,6 +44,7 @@
 #endif
 
 #include <stdbool.h>
+#include <errno.h>
 #include <stdint.h>
 #include <limits.h>
 #include <stdio.h>
@@ -176,13 +177,7 @@ static const char *COLOR_ENHANCE_EFFECT_SRC =
 	"    }\n"
 	"}\n";
 
-struct udp_packet_header {
-	uint32_t frame_id;
-	uint16_t chunk_index;
-	uint16_t total_chunks;
-	uint32_t payload_size;
-};
-
+/* Raw MJPEG byte stream over UDP: no private packet header. */
 struct color_enhancement_filter_data {
 	obs_source_t *context;
 
@@ -237,7 +232,6 @@ struct color_enhancement_filter_data {
 	size_t frame_data_size;   /* bytes belonging to the current frame */
 	int frame_width;
 	int frame_height;
-	uint32_t frame_counter;
 	uint64_t last_capture_ns;
 
 	/* GPU / Render resources */
@@ -274,17 +268,19 @@ static void jpeg_write_cb(void *context, void *data, int size)
 #endif
 
 static bool send_udp_frame(struct color_enhancement_filter_data *filter,
-                           const uint8_t *payload, size_t payload_len,
-                           uint32_t frame_id)
+                           const uint8_t *payload, size_t payload_len)
 {
     struct sockaddr_in addr;
+
     pthread_mutex_lock(&filter->mutex);
     addr = filter->target_addr;
     int port = filter->target_port;
     pthread_mutex_unlock(&filter->mutex);
 
-    if (!payload || payload_len == 0 || port <= 0 || addr.sin_addr.s_addr == 0)
+    if (!payload || payload_len == 0 || port <= 0 ||
+        addr.sin_addr.s_addr == 0)
         return false;
+
 #ifdef _WIN32
     if (filter->udp_socket == INVALID_SOCKET)
         return false;
@@ -293,47 +289,46 @@ static bool send_udp_frame(struct color_enhancement_filter_data *filter,
         return false;
 #endif
 
-    size_t chunk_count = (payload_len + UDP_MAX_PAYLOAD - 1) / UDP_MAX_PAYLOAD;
-    if (chunk_count == 0 || chunk_count > UINT16_MAX)
-        return false;
-
-    uint16_t total_chunks = (uint16_t)chunk_count;
-    uint8_t packet[sizeof(struct udp_packet_header) + UDP_MAX_PAYLOAD];
-
-    for (uint16_t i = 0; i < total_chunks; i++) {
-        size_t offset = (size_t)i * UDP_MAX_PAYLOAD;
+    /*
+     * Match FFmpeg's raw MJPEG-over-UDP model: send the JPEG byte stream
+     * unchanged, split only to stay below a conservative Ethernet MTU.
+     * The receiver concatenates UDP payload bytes and parses JPEG SOI/EOI.
+     * Do not prepend frame IDs, chunk numbers, lengths, or other metadata.
+     */
+    size_t offset = 0;
+    while (offset < payload_len) {
         size_t chunk_len = payload_len - offset;
         if (chunk_len > UDP_MAX_PAYLOAD)
             chunk_len = UDP_MAX_PAYLOAD;
 
-        struct udp_packet_header hdr = {0};
-        hdr.frame_id = frame_id;
-        hdr.chunk_index = i;
-        hdr.total_chunks = total_chunks;
-        hdr.payload_size = (uint32_t)chunk_len;
-
-        memcpy(packet, &hdr, sizeof(hdr));
-        memcpy(packet + sizeof(hdr), payload + offset, chunk_len);
-
-        int packet_len = (int)(sizeof(hdr) + chunk_len);
 #ifdef _WIN32
-        int sent = sendto(filter->udp_socket, (const char *)packet, packet_len, 0,
+        int sent = sendto(filter->udp_socket,
+                          (const char *)(payload + offset),
+                          (int)chunk_len, 0,
                           (const struct sockaddr *)&addr, sizeof(addr));
-        if (sent == SOCKET_ERROR || sent != packet_len) {
-            blog(LOG_DEBUG, "[color-filter] UDP frame %u aborted at chunk %u/%u (WSA %d)",
-                 frame_id, (unsigned)i, (unsigned)total_chunks, WSAGetLastError());
+        if (sent == SOCKET_ERROR || sent != (int)chunk_len) {
+            int err = WSAGetLastError();
+            blog(LOG_DEBUG,
+                 "[color-filter] MJPEG UDP frame aborted at byte %llu/%llu (WSA %d)",
+                 (unsigned long long)offset,
+                 (unsigned long long)payload_len, err);
             return false;
         }
 #else
-        ssize_t sent = sendto(filter->udp_socket, packet, (size_t)packet_len, 0,
+        ssize_t sent = sendto(filter->udp_socket, payload + offset,
+                              chunk_len, 0,
                               (const struct sockaddr *)&addr, sizeof(addr));
-        if (sent < 0 || sent != (ssize_t)packet_len) {
-            blog(LOG_DEBUG, "[color-filter] UDP frame %u aborted at chunk %u/%u",
-                 frame_id, (unsigned)i, (unsigned)total_chunks);
+        if (sent < 0 || (size_t)sent != chunk_len) {
+            blog(LOG_DEBUG,
+                 "[color-filter] MJPEG UDP frame aborted at byte %llu/%llu (errno %d)",
+                 (unsigned long long)offset,
+                 (unsigned long long)payload_len, errno);
             return false;
         }
 #endif
+        offset += chunk_len;
     }
+
     return true;
 }
 
@@ -505,7 +500,6 @@ static void *network_sender_thread(void *arg)
 		size_t size = filter->frame_data_size;
 		int w = filter->frame_width;
 		int h = filter->frame_height;
-		uint32_t frame_id = filter->frame_counter;
 		int quality = filter->jpeg_quality;
 
 		if (size == 0 || w <= 0 || h <= 0) {
@@ -533,7 +527,7 @@ static void *network_sender_thread(void *arg)
 		size_t jpeg_size = 0;
 		if (encode_jpeg_wic(local_buf, w, h, quality, &jpeg_buf,
 				    &jpeg_size) && jpeg_size > 0) {
-			send_udp_frame(filter, jpeg_buf, jpeg_size, frame_id);
+			send_udp_frame(filter, jpeg_buf, jpeg_size);
 			free(jpeg_buf);
 		}
 #elif defined(USE_STB_IMAGE_WRITE)
@@ -541,7 +535,7 @@ static void *network_sender_thread(void *arg)
 		if (stbi_write_jpg_to_func(jpeg_write_cb, &jpeg, w, h, 4,
 					   local_buf, quality) &&
 		    jpeg.size > 0) {
-			send_udp_frame(filter, jpeg.data, jpeg.size, frame_id);
+			send_udp_frame(filter, jpeg.data, jpeg.size);
 		}
 		free(jpeg.data);
 #else
@@ -549,7 +543,6 @@ static void *network_sender_thread(void *arg)
 		UNUSED_PARAMETER(h);
 		UNUSED_PARAMETER(quality);
 		UNUSED_PARAMETER(size);
-		UNUSED_PARAMETER(frame_id);
 #endif
 	}
 
@@ -1064,7 +1057,6 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 					filter->frame_data_size = needed;
 					filter->frame_width = (int)out_w;
 					filter->frame_height = (int)out_h;
-					filter->frame_counter++;
 					filter->has_new_frame = true;
 					pthread_cond_signal(&filter->frame_cond);
 				}
