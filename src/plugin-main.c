@@ -1,18 +1,14 @@
 /*
- * Reconstructed OBS Studio Plugin: obs-color-filter.dll
+ * Reconstructed OBS Studio Plugin: obs-color-filter.dll (V11)
  * Filter ID: "color_enhancement_filter"
  * Display Name: "Ultra-low Latency Color Enhancement"
  *
- * Reconstructed from x86_64 PE binary (Ghidra 12.2 / REA) + OBS Studio SDK.
- * Includes:
- *   - Full OBS filter lifecycle, properties, defaults, and update logic
- *   - Embedded OBS GPU shader (.effect) for crop/zoom, target color enhancement,
- *     shadow rejection, contrast crush, and outline thickening (dilation)
- *   - GPU-to-CPU staging (gs_texrender + gs_stagesurface) with FPS pacing
- *   - Low-latency raw MJPEG UDP sender (latest-frame-wins, reusable WIC resources)
- *
- * Optional: Define USE_STB_IMAGE_WRITE and place stb_image_write.h in the
- * include path to enable built-in JPEG encoding.
+ * V11 optimizations over V10:
+ *   - Triple-buffered staging surfaces + D3D11 event query + DO_NOT_WAIT map
+ *     when running under Direct3D 11 to avoid GPU->CPU stalls
+ *   - Safe fallback to standard staging when not on D3D11
+ *   - Preserves V10 WIC reuse, BGR buffer reuse, sequential JPEG order,
+ *     all resolutions, and raw 1400-byte UDP MJPEG stream
  */
 
 #include <obs-module.h>
@@ -29,10 +25,12 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <wincodec.h>
+#include <d3d11.h>
 #include <objbase.h>
 #include <oleauto.h>
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 #else
@@ -55,6 +53,7 @@ OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE("obs-color-filter", "en-US")
 
 #define UDP_MAX_PAYLOAD 1400
+#define STAGING_RING_SIZE 3
 
 #if defined(_WIN32)
 #define UDP_SOCKET_INVALID INVALID_SOCKET
@@ -177,6 +176,16 @@ static const char *COLOR_ENHANCE_EFFECT_SRC =
 	"    }\n"
 	"}\n";
 
+#ifdef _WIN32
+struct d3d11_async_slot {
+	ID3D11Query *event_query;
+	bool query_issued;
+	bool has_pending_copy;
+	uint32_t width;
+	uint32_t height;
+};
+#endif
+
 /* Raw MJPEG byte stream over UDP: no private packet header. */
 struct color_enhancement_filter_data {
 	obs_source_t *context;
@@ -234,12 +243,22 @@ struct color_enhancement_filter_data {
 	int frame_height;
 	uint64_t last_capture_ns;
 
-	/* GPU / Render resources */
+	/* GPU / Render resources (triple-buffered staging ring) */
 	gs_effect_t *effect;
 	gs_texrender_t *texrender;
-	gs_stagesurf_t *stagesurface;
+	gs_stagesurf_t *stagesurfaces[STAGING_RING_SIZE];
 	uint32_t stage_width;
 	uint32_t stage_height;
+	size_t write_idx;
+	size_t read_idx;
+	size_t queued_count;
+
+#ifdef _WIN32
+	bool d3d11_async_ready;
+	ID3D11Device *d3d_device;
+	ID3D11DeviceContext *d3d_context;
+	struct d3d11_async_slot d3d_slots[STAGING_RING_SIZE];
+#endif
 };
 
 struct jpeg_mem_ctx {
@@ -268,210 +287,210 @@ static void jpeg_write_cb(void *context, void *data, int size)
 #endif
 
 static bool send_udp_frame(struct color_enhancement_filter_data *filter,
-                           const uint8_t *payload, size_t payload_len)
+			   const uint8_t *payload, size_t payload_len)
 {
-    struct sockaddr_in addr;
+	struct sockaddr_in addr;
 
-    pthread_mutex_lock(&filter->mutex);
-    addr = filter->target_addr;
-    int port = filter->target_port;
-    pthread_mutex_unlock(&filter->mutex);
+	pthread_mutex_lock(&filter->mutex);
+	addr = filter->target_addr;
+	int port = filter->target_port;
+	pthread_mutex_unlock(&filter->mutex);
 
-    if (!payload || payload_len == 0 || port <= 0 ||
-        addr.sin_addr.s_addr == 0)
-        return false;
-
-#ifdef _WIN32
-    if (filter->udp_socket == INVALID_SOCKET)
-        return false;
-#else
-    if (filter->udp_socket < 0)
-        return false;
-#endif
-
-    /*
-     * Match FFmpeg's raw MJPEG-over-UDP model: send the JPEG byte stream
-     * unchanged, split only to stay below a conservative Ethernet MTU.
-     * The receiver concatenates UDP payload bytes and parses JPEG SOI/EOI.
-     * Do not prepend frame IDs, chunk numbers, lengths, or other metadata.
-     */
-    size_t offset = 0;
-    while (offset < payload_len) {
-        size_t chunk_len = payload_len - offset;
-        if (chunk_len > UDP_MAX_PAYLOAD)
-            chunk_len = UDP_MAX_PAYLOAD;
+	if (!payload || payload_len == 0 || port <= 0 ||
+	    addr.sin_addr.s_addr == 0)
+		return false;
 
 #ifdef _WIN32
-        int sent = sendto(filter->udp_socket,
-                          (const char *)(payload + offset),
-                          (int)chunk_len, 0,
-                          (const struct sockaddr *)&addr, sizeof(addr));
-        if (sent == SOCKET_ERROR || sent != (int)chunk_len) {
-            int err = WSAGetLastError();
-            blog(LOG_DEBUG,
-                 "[color-filter] MJPEG UDP frame aborted at byte %llu/%llu (WSA %d)",
-                 (unsigned long long)offset,
-                 (unsigned long long)payload_len, err);
-            return false;
-        }
+	if (filter->udp_socket == INVALID_SOCKET)
+		return false;
 #else
-        ssize_t sent = sendto(filter->udp_socket, payload + offset,
-                              chunk_len, 0,
-                              (const struct sockaddr *)&addr, sizeof(addr));
-        if (sent < 0 || (size_t)sent != chunk_len) {
-            blog(LOG_DEBUG,
-                 "[color-filter] MJPEG UDP frame aborted at byte %llu/%llu (errno %d)",
-                 (unsigned long long)offset,
-                 (unsigned long long)payload_len, errno);
-            return false;
-        }
+	if (filter->udp_socket < 0)
+		return false;
 #endif
-        offset += chunk_len;
-    }
 
-    return true;
+	/*
+	 * Match FFmpeg's raw MJPEG-over-UDP model: send the JPEG byte stream
+	 * unchanged, split only to stay below a conservative Ethernet MTU.
+	 * The receiver concatenates UDP payload bytes and parses JPEG SOI/EOI.
+	 * Do not prepend frame IDs, chunk numbers, lengths, or other metadata.
+	 */
+	size_t offset = 0;
+	while (offset < payload_len) {
+		size_t chunk_len = payload_len - offset;
+		if (chunk_len > UDP_MAX_PAYLOAD)
+			chunk_len = UDP_MAX_PAYLOAD;
+
+#ifdef _WIN32
+		int sent = sendto(filter->udp_socket,
+				  (const char *)(payload + offset),
+				  (int)chunk_len, 0,
+				  (const struct sockaddr *)&addr, sizeof(addr));
+		if (sent == SOCKET_ERROR || sent != (int)chunk_len) {
+			int err = WSAGetLastError();
+			blog(LOG_DEBUG,
+			     "[color-filter] MJPEG UDP frame aborted at byte %llu/%llu (WSA %d)",
+			     (unsigned long long)offset,
+			     (unsigned long long)payload_len, err);
+			return false;
+		}
+#else
+		ssize_t sent = sendto(filter->udp_socket, payload + offset,
+				      chunk_len, 0,
+				      (const struct sockaddr *)&addr, sizeof(addr));
+		if (sent < 0 || (size_t)sent != chunk_len) {
+			blog(LOG_DEBUG,
+			     "[color-filter] MJPEG UDP frame aborted at byte %llu/%llu (errno %d)",
+			     (unsigned long long)offset,
+			     (unsigned long long)payload_len, errno);
+			return false;
+		}
+#endif
+		offset += chunk_len;
+	}
+
+	return true;
 }
 
 #ifdef _WIN32
 static bool encode_jpeg_wic(IWICImagingFactory *factory,
-                            const uint8_t *rgba, int width, int height,
-                            int quality, uint8_t **bgr_buffer,
-                            size_t *bgr_capacity, uint8_t **out_buf,
-                            size_t *out_size)
+			    const uint8_t *rgba, int width, int height,
+			    int quality, uint8_t **bgr_buffer,
+			    size_t *bgr_capacity, uint8_t **out_buf,
+			    size_t *out_size)
 {
-    IStream *stream = NULL;
-    IWICBitmapEncoder *encoder = NULL;
-    IWICBitmapFrameEncode *frame = NULL;
-    IPropertyBag2 *props = NULL;
-    bool ok = false;
+	IStream *stream = NULL;
+	IWICBitmapEncoder *encoder = NULL;
+	IWICBitmapFrameEncode *frame = NULL;
+	IPropertyBag2 *props = NULL;
+	bool ok = false;
 
-    if (!factory || !rgba || !bgr_buffer || !bgr_capacity ||
-        !out_buf || !out_size || width <= 0 || height <= 0)
-        return false;
+	if (!factory || !rgba || !bgr_buffer || !bgr_capacity ||
+	    !out_buf || !out_size || width <= 0 || height <= 0)
+		return false;
 
-    *out_buf = NULL;
-    *out_size = 0;
-    if (quality < 1) quality = 1;
-    if (quality > 100) quality = 100;
+	*out_buf = NULL;
+	*out_size = 0;
+	if (quality < 1) quality = 1;
+	if (quality > 100) quality = 100;
 
-    if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stream)))
-        goto cleanup;
+	if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stream)))
+		goto cleanup;
 
-    if (FAILED(factory->lpVtbl->CreateEncoder(
-                factory, &GUID_ContainerFormatJpeg, NULL, &encoder)))
-        goto cleanup;
+	if (FAILED(factory->lpVtbl->CreateEncoder(
+		    factory, &GUID_ContainerFormatJpeg, NULL, &encoder)))
+		goto cleanup;
 
-    if (FAILED(encoder->lpVtbl->Initialize(encoder, stream,
-                                          WICBitmapEncoderNoCache)))
-        goto cleanup;
+	if (FAILED(encoder->lpVtbl->Initialize(encoder, stream,
+					      WICBitmapEncoderNoCache)))
+		goto cleanup;
 
-    if (FAILED(encoder->lpVtbl->CreateNewFrame(encoder, &frame, &props)))
-        goto cleanup;
+	if (FAILED(encoder->lpVtbl->CreateNewFrame(encoder, &frame, &props)))
+		goto cleanup;
 
-    if (props) {
-        PROPBAG2 opt = {0};
-        opt.pstrName = L"ImageQuality";
-        VARIANT var;
-        VariantInit(&var);
-        var.vt = VT_R4;
-        var.fltVal = (float)quality / 100.0f;
-        props->lpVtbl->Write(props, 1, &opt, &var);
-        VariantClear(&var);
-    }
+	if (props) {
+		PROPBAG2 opt = {0};
+		opt.pstrName = L"ImageQuality";
+		VARIANT var;
+		VariantInit(&var);
+		var.vt = VT_R4;
+		var.fltVal = (float)quality / 100.0f;
+		props->lpVtbl->Write(props, 1, &opt, &var);
+		VariantClear(&var);
+	}
 
-    if (FAILED(frame->lpVtbl->Initialize(frame, props)))
-        goto cleanup;
-    if (FAILED(frame->lpVtbl->SetSize(frame, (UINT)width, (UINT)height)))
-        goto cleanup;
+	if (FAILED(frame->lpVtbl->Initialize(frame, props)))
+		goto cleanup;
+	if (FAILED(frame->lpVtbl->SetSize(frame, (UINT)width, (UINT)height)))
+		goto cleanup;
 
-    WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
-    if (FAILED(frame->lpVtbl->SetPixelFormat(frame, &fmt)))
-        goto cleanup;
-    /* SetPixelFormat is an in/out parameter: never feed BGR bytes to a
-       different negotiated format. The Windows JPEG encoder supports BGR. */
-    if (!IsEqualGUID(&fmt, &GUID_WICPixelFormat24bppBGR))
-        goto cleanup;
+	WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+	if (FAILED(frame->lpVtbl->SetPixelFormat(frame, &fmt)))
+		goto cleanup;
+	/* SetPixelFormat is an in/out parameter: never feed BGR bytes to a
+	   different negotiated format. The Windows JPEG encoder supports BGR. */
+	if (!IsEqualGUID(&fmt, &GUID_WICPixelFormat24bppBGR))
+		goto cleanup;
 
-    if ((size_t)width > SIZE_MAX / 3 ||
-        (size_t)height > SIZE_MAX / ((size_t)width * 3))
-        goto cleanup;
+	if ((size_t)width > SIZE_MAX / 3 ||
+	    (size_t)height > SIZE_MAX / ((size_t)width * 3))
+		goto cleanup;
 
-    UINT stride = (UINT)width * 3;
-    size_t bgr_size = (size_t)stride * (size_t)height;
-    if (bgr_size > UINT_MAX)
-        goto cleanup;
+	UINT stride = (UINT)width * 3;
+	size_t bgr_size = (size_t)stride * (size_t)height;
+	if (bgr_size > UINT_MAX)
+		goto cleanup;
 
-    if (bgr_size > *bgr_capacity) {
-        uint8_t *new_bgr = realloc(*bgr_buffer, bgr_size);
-        if (!new_bgr)
-            goto cleanup;
-        *bgr_buffer = new_bgr;
-        *bgr_capacity = bgr_size;
-    }
-    uint8_t *bgr = *bgr_buffer;
+	if (bgr_size > *bgr_capacity) {
+		uint8_t *new_bgr = realloc(*bgr_buffer, bgr_size);
+		if (!new_bgr)
+			goto cleanup;
+		*bgr_buffer = new_bgr;
+		*bgr_capacity = bgr_size;
+	}
+	uint8_t *bgr = *bgr_buffer;
 
-    for (int y = 0; y < height; y++) {
-        const uint8_t *src = rgba + (size_t)y * (size_t)width * 4;
-        uint8_t *dst = bgr + (size_t)y * (size_t)stride;
-        for (int x = 0; x < width; x++) {
-            dst[x * 3 + 0] = src[x * 4 + 2];
-            dst[x * 3 + 1] = src[x * 4 + 1];
-            dst[x * 3 + 2] = src[x * 4 + 0];
-        }
-    }
+	for (int y = 0; y < height; y++) {
+		const uint8_t *src = rgba + (size_t)y * (size_t)width * 4;
+		uint8_t *dst = bgr + (size_t)y * (size_t)stride;
+		for (int x = 0; x < width; x++) {
+			dst[x * 3 + 0] = src[x * 4 + 2];
+			dst[x * 3 + 1] = src[x * 4 + 1];
+			dst[x * 3 + 2] = src[x * 4 + 0];
+		}
+	}
 
-    HRESULT hr_write = frame->lpVtbl->WritePixels(
-        frame, (UINT)height, stride, (UINT)bgr_size, (BYTE *)bgr);
-    if (FAILED(hr_write))
-        goto cleanup;
-    if (FAILED(frame->lpVtbl->Commit(frame)))
-        goto cleanup;
-    if (FAILED(encoder->lpVtbl->Commit(encoder)))
-        goto cleanup;
+	HRESULT hr_write = frame->lpVtbl->WritePixels(
+		frame, (UINT)height, stride, (UINT)bgr_size, (BYTE *)bgr);
+	if (FAILED(hr_write))
+		goto cleanup;
+	if (FAILED(frame->lpVtbl->Commit(frame)))
+		goto cleanup;
+	if (FAILED(encoder->lpVtbl->Commit(encoder)))
+		goto cleanup;
 
-    /* GlobalSize() reports the HGLOBAL allocation size (rounded by the
-       allocator), not necessarily the logical JPEG stream length. */
-    STATSTG stat = {0};
-    if (FAILED(stream->lpVtbl->Stat(stream, &stat, STATFLAG_NONAME)))
-        goto cleanup;
-    ULONGLONG logical_size = stat.cbSize.QuadPart;
-    if (logical_size < 4 || logical_size > (ULONGLONG)SIZE_MAX)
-        goto cleanup;
+	/* GlobalSize() reports the HGLOBAL allocation size (rounded by the
+	   allocator), not necessarily the logical JPEG stream length. */
+	STATSTG stat = {0};
+	if (FAILED(stream->lpVtbl->Stat(stream, &stat, STATFLAG_NONAME)))
+		goto cleanup;
+	ULONGLONG logical_size = stat.cbSize.QuadPart;
+	if (logical_size < 4 || logical_size > (ULONGLONG)SIZE_MAX)
+		goto cleanup;
 
-    HGLOBAL hmem = NULL;
-    if (FAILED(GetHGlobalFromStream(stream, &hmem)) || !hmem)
-        goto cleanup;
+	HGLOBAL hmem = NULL;
+	if (FAILED(GetHGlobalFromStream(stream, &hmem)) || !hmem)
+		goto cleanup;
 
-    void *ptr = GlobalLock(hmem);
-    if (!ptr)
-        goto cleanup;
+	void *ptr = GlobalLock(hmem);
+	if (!ptr)
+		goto cleanup;
 
-    size_t jpeg_size = (size_t)logical_size;
-    uint8_t *jpeg = malloc(jpeg_size);
-    if (jpeg) {
-        memcpy(jpeg, ptr, jpeg_size);
-        /* Guard the transport against non-JPEG output or a truncated stream. */
-        if (jpeg[0] == 0xFF && jpeg[1] == 0xD8 &&
-            jpeg[jpeg_size - 2] == 0xFF && jpeg[jpeg_size - 1] == 0xD9) {
-            *out_buf = jpeg;
-            *out_size = jpeg_size;
-            ok = true;
-        } else {
-            free(jpeg);
-        }
-    }
-    GlobalUnlock(hmem);
+	size_t jpeg_size = (size_t)logical_size;
+	uint8_t *jpeg = malloc(jpeg_size);
+	if (jpeg) {
+		memcpy(jpeg, ptr, jpeg_size);
+		/* Guard the transport against non-JPEG output or a truncated stream. */
+		if (jpeg[0] == 0xFF && jpeg[1] == 0xD8 &&
+		    jpeg[jpeg_size - 2] == 0xFF && jpeg[jpeg_size - 1] == 0xD9) {
+			*out_buf = jpeg;
+			*out_size = jpeg_size;
+			ok = true;
+		} else {
+			free(jpeg);
+		}
+	}
+	GlobalUnlock(hmem);
 
 cleanup:
-    if (props)
-        props->lpVtbl->Release(props);
-    if (frame)
-        frame->lpVtbl->Release(frame);
-    if (encoder)
-        encoder->lpVtbl->Release(encoder);
-    if (stream)
-        stream->lpVtbl->Release(stream);
-    return ok;
+	if (props)
+		props->lpVtbl->Release(props);
+	if (frame)
+		frame->lpVtbl->Release(frame);
+	if (encoder)
+		encoder->lpVtbl->Release(encoder);
+	if (stream)
+		stream->lpVtbl->Release(stream);
+	return ok;
 }
 #endif
 
@@ -566,6 +585,146 @@ static void *network_sender_thread(void *arg)
 		CoUninitialize();
 #endif
 	return NULL;
+}
+
+#ifdef _WIN32
+static void release_d3d11_async(struct color_enhancement_filter_data *filter)
+{
+	for (size_t i = 0; i < STAGING_RING_SIZE; i++) {
+		if (filter->d3d_slots[i].event_query) {
+			filter->d3d_slots[i].event_query->lpVtbl->Release(
+				filter->d3d_slots[i].event_query);
+			filter->d3d_slots[i].event_query = NULL;
+		}
+		filter->d3d_slots[i].query_issued = false;
+		filter->d3d_slots[i].has_pending_copy = false;
+		filter->d3d_slots[i].width = 0;
+		filter->d3d_slots[i].height = 0;
+	}
+	if (filter->d3d_context) {
+		filter->d3d_context->lpVtbl->Release(filter->d3d_context);
+		filter->d3d_context = NULL;
+	}
+	if (filter->d3d_device) {
+		filter->d3d_device->lpVtbl->Release(filter->d3d_device);
+		filter->d3d_device = NULL;
+	}
+	filter->d3d11_async_ready = false;
+}
+
+static void init_d3d11_async(struct color_enhancement_filter_data *filter)
+{
+	release_d3d11_async(filter);
+
+	if (gs_get_device_type() != GS_DEVICE_DIRECT3D_11)
+		return;
+
+	void *raw_dev = gs_get_device_obj();
+	if (!raw_dev)
+		return;
+
+	ID3D11Device *dev = (ID3D11Device *)raw_dev;
+	dev->lpVtbl->AddRef(dev);
+
+	ID3D11DeviceContext *ctx = NULL;
+	dev->lpVtbl->GetImmediateContext(dev, &ctx);
+	if (!ctx) {
+		dev->lpVtbl->Release(dev);
+		return;
+	}
+
+	D3D11_QUERY_DESC qdesc = {0};
+	qdesc.Query = D3D11_QUERY_EVENT;
+
+	bool ok = true;
+	for (size_t i = 0; i < STAGING_RING_SIZE; i++) {
+		HRESULT hr = dev->lpVtbl->CreateQuery(
+			dev, &qdesc, &filter->d3d_slots[i].event_query);
+		if (FAILED(hr) || !filter->d3d_slots[i].event_query) {
+			ok = false;
+			break;
+		}
+	}
+
+	if (!ok) {
+		for (size_t i = 0; i < STAGING_RING_SIZE; i++) {
+			if (filter->d3d_slots[i].event_query) {
+				filter->d3d_slots[i].event_query->lpVtbl->Release(
+					filter->d3d_slots[i].event_query);
+				filter->d3d_slots[i].event_query = NULL;
+			}
+		}
+		ctx->lpVtbl->Release(ctx);
+		dev->lpVtbl->Release(dev);
+		return;
+	}
+
+	filter->d3d_device = dev;
+	filter->d3d_context = ctx;
+	filter->d3d11_async_ready = true;
+}
+#endif
+
+static void ensure_staging_ring(struct color_enhancement_filter_data *filter,
+				uint32_t w, uint32_t h)
+{
+	if (filter->stage_width == w && filter->stage_height == h &&
+	    filter->stagesurfaces[0] != NULL)
+		return;
+
+	for (size_t i = 0; i < STAGING_RING_SIZE; i++) {
+		if (filter->stagesurfaces[i]) {
+			gs_stagesurface_destroy(filter->stagesurfaces[i]);
+			filter->stagesurfaces[i] = NULL;
+		}
+#ifdef _WIN32
+		filter->d3d_slots[i].query_issued = false;
+		filter->d3d_slots[i].has_pending_copy = false;
+		filter->d3d_slots[i].width = w;
+		filter->d3d_slots[i].height = h;
+#endif
+	}
+
+	filter->stage_width = w;
+	filter->stage_height = h;
+	filter->write_idx = 0;
+	filter->read_idx = 0;
+	filter->queued_count = 0;
+
+	for (size_t i = 0; i < STAGING_RING_SIZE; i++) {
+		filter->stagesurfaces[i] = gs_stagesurface_create(w, h, GS_RGBA);
+	}
+}
+
+static void publish_rgba_frame(struct color_enhancement_filter_data *filter,
+			       const uint8_t *mapped_data, uint32_t linesize,
+			       uint32_t out_w, uint32_t out_h)
+{
+	if (!mapped_data || out_w == 0 || out_h == 0)
+		return;
+
+	size_t needed = (size_t)out_w * out_h * 4;
+	pthread_mutex_lock(&filter->frame_mutex);
+	if (needed > filter->frame_buffer_size) {
+		uint8_t *new_buffer = brealloc(filter->frame_buffer, needed);
+		if (new_buffer) {
+			filter->frame_buffer = new_buffer;
+			filter->frame_buffer_size = needed;
+		}
+	}
+	if (filter->frame_buffer && filter->frame_buffer_size >= needed) {
+		for (uint32_t y = 0; y < out_h; y++) {
+			memcpy(filter->frame_buffer + (size_t)y * out_w * 4,
+			       mapped_data + (size_t)y * linesize,
+			       (size_t)out_w * 4);
+		}
+		filter->frame_data_size = needed;
+		filter->frame_width = (int)out_w;
+		filter->frame_height = (int)out_h;
+		filter->has_new_frame = true;
+		pthread_cond_signal(&filter->frame_cond);
+	}
+	pthread_mutex_unlock(&filter->frame_mutex);
 }
 
 static const char *color_filter_get_name(void *unused)
@@ -767,6 +926,9 @@ static void *color_filter_create(obs_data_t *settings, obs_source_t *context)
 		bfree(err);
 	}
 	filter->texrender = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+#ifdef _WIN32
+	init_d3d11_async(filter);
+#endif
 	obs_leave_graphics();
 
 	filter->thread_running = true;
@@ -807,10 +969,15 @@ static void color_filter_destroy(void *data)
 #endif
 
 	obs_enter_graphics();
+#ifdef _WIN32
+	release_d3d11_async(filter);
+#endif
 	if (filter->texrender)
 		gs_texrender_destroy(filter->texrender);
-	if (filter->stagesurface)
-		gs_stagesurface_destroy(filter->stagesurface);
+	for (size_t i = 0; i < STAGING_RING_SIZE; i++) {
+		if (filter->stagesurfaces[i])
+			gs_stagesurface_destroy(filter->stagesurfaces[i]);
+	}
 	if (filter->effect)
 		gs_effect_destroy(filter->effect);
 	obs_leave_graphics();
@@ -983,6 +1150,73 @@ static void set_effect_params(struct color_enhancement_filter_data *filter,
 		filter->enable_thickening);
 }
 
+#ifdef _WIN32
+static void drain_ready_d3d11_frames(struct color_enhancement_filter_data *filter,
+				     uint32_t out_w, uint32_t out_h)
+{
+	if (!filter->d3d11_async_ready || !filter->d3d_context)
+		return;
+
+	/* Drain any finished slots, keeping the newest ready frame (latest-frame-wins). */
+	while (filter->queued_count > 0) {
+		size_t idx = filter->read_idx;
+		struct d3d11_async_slot *slot = &filter->d3d_slots[idx];
+		gs_stagesurf_t *surf = filter->stagesurfaces[idx];
+
+		if (!surf || !slot->has_pending_copy ||
+		    slot->width != out_w || slot->height != out_h) {
+			slot->has_pending_copy = false;
+			slot->query_issued = false;
+			filter->read_idx = (filter->read_idx + 1) % STAGING_RING_SIZE;
+			filter->queued_count--;
+			continue;
+		}
+
+		if (slot->event_query && slot->query_issued) {
+			BOOL done = FALSE;
+			HRESULT qhr = filter->d3d_context->lpVtbl->GetData(
+				filter->d3d_context,
+				(ID3D11Asynchronous *)slot->event_query,
+				&done, sizeof(BOOL),
+				D3D11_ASYNC_GETDATA_DONOTFLUSH);
+			if (qhr != S_OK || !done) {
+				/* GPU hasn't finished this slot yet: do not block. */
+				break;
+			}
+			slot->query_issued = false;
+		}
+
+		ID3D11Texture2D *d3d_tex =
+			(ID3D11Texture2D *)gs_stagesurface_get_obj(surf);
+		if (d3d_tex) {
+			D3D11_MAPPED_SUBRESOURCE mapped;
+			memset(&mapped, 0, sizeof(mapped));
+			HRESULT mhr = filter->d3d_context->lpVtbl->Map(
+				filter->d3d_context,
+				(ID3D11Resource *)d3d_tex, 0,
+				D3D11_MAP_READ,
+				D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+			if (mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
+				break;
+			}
+			if (SUCCEEDED(mhr) && mapped.pData) {
+				publish_rgba_frame(filter,
+						   (const uint8_t *)mapped.pData,
+						   mapped.RowPitch,
+						   out_w, out_h);
+				filter->d3d_context->lpVtbl->Unmap(
+					filter->d3d_context,
+					(ID3D11Resource *)d3d_tex, 0);
+			}
+		}
+
+		slot->has_pending_copy = false;
+		filter->read_idx = (filter->read_idx + 1) % STAGING_RING_SIZE;
+		filter->queued_count--;
+	}
+}
+#endif
+
 static void color_filter_video_render(void *data, gs_effect_t *effect)
 {
 	struct color_enhancement_filter_data *filter = data;
@@ -1007,14 +1241,6 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 	if (!filter->enable_network_output || !filter->texrender)
 		return;
 
-	uint64_t now_ns = os_gettime_ns();
-	uint64_t min_interval_ns =
-		(filter->max_fps > 0) ? (1000000000ULL / (uint64_t)filter->max_fps)
-				      : 0;
-	if (now_ns - filter->last_capture_ns < min_interval_ns)
-		return;
-	filter->last_capture_ns = now_ns;
-
 	if (src_w == 0 || src_h == 0)
 		return;
 
@@ -1025,15 +1251,21 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 	if (out_w == 0 || out_h == 0)
 		return;
 
-	if (!filter->stagesurface || filter->stage_width != out_w ||
-	    filter->stage_height != out_h) {
-		if (filter->stagesurface)
-			gs_stagesurface_destroy(filter->stagesurface);
-		filter->stagesurface =
-			gs_stagesurface_create(out_w, out_h, GS_RGBA);
-		filter->stage_width = out_w;
-		filter->stage_height = out_h;
+	ensure_staging_ring(filter, out_w, out_h);
+
+#ifdef _WIN32
+	if (filter->d3d11_async_ready) {
+		drain_ready_d3d11_frames(filter, out_w, out_h);
 	}
+#endif
+
+	uint64_t now_ns = os_gettime_ns();
+	uint64_t min_interval_ns =
+		(filter->max_fps > 0) ? (1000000000ULL / (uint64_t)filter->max_fps)
+				      : 0;
+	if (now_ns - filter->last_capture_ns < min_interval_ns)
+		return;
+	filter->last_capture_ns = now_ns;
 
 	gs_texrender_reset(filter->texrender);
 	gs_blend_state_push();
@@ -1049,38 +1281,56 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 		gs_texrender_end(filter->texrender);
 
 		gs_texture_t *tex = gs_texrender_get_texture(filter->texrender);
-		if (tex && filter->stagesurface) {
-			gs_stage_texture(filter->stagesurface, tex);
-			gs_flush();
-			uint8_t *mapped_data = NULL;
-			uint32_t linesize = 0;
-			if (gs_stagesurface_map(filter->stagesurface,
-						&mapped_data, &linesize)) {
-				size_t needed = (size_t)out_w * out_h * 4;
-				pthread_mutex_lock(&filter->frame_mutex);
-				if (needed > filter->frame_buffer_size) {
-					uint8_t *new_buffer = brealloc(filter->frame_buffer, needed);
-					if (new_buffer) {
-						filter->frame_buffer = new_buffer;
-						filter->frame_buffer_size = needed;
-					}
+		if (tex) {
+#ifdef _WIN32
+			if (filter->d3d11_async_ready) {
+				/* If all 3 staging slots are still busy, advance read_idx
+				   to overwrite the oldest unread slot (latest-frame-wins). */
+				if (filter->queued_count >= STAGING_RING_SIZE) {
+					filter->d3d_slots[filter->read_idx].has_pending_copy = false;
+					filter->d3d_slots[filter->read_idx].query_issued = false;
+					filter->read_idx =
+						(filter->read_idx + 1) % STAGING_RING_SIZE;
+					filter->queued_count--;
 				}
-				if (filter->frame_buffer && filter->frame_buffer_size >= needed) {
-					for (uint32_t y = 0; y < out_h; y++) {
-						memcpy(filter->frame_buffer +
-							       (size_t)y * out_w * 4,
-						       mapped_data + (size_t)y * linesize,
-						       (size_t)out_w * 4);
-					}
-					filter->frame_data_size = needed;
-					filter->frame_width = (int)out_w;
-					filter->frame_height = (int)out_h;
-					filter->has_new_frame = true;
-					pthread_cond_signal(&filter->frame_cond);
-				}
-				pthread_mutex_unlock(&filter->frame_mutex);
 
-				gs_stagesurface_unmap(filter->stagesurface);
+				size_t idx = filter->write_idx;
+				gs_stagesurf_t *surf = filter->stagesurfaces[idx];
+				if (surf) {
+					gs_stage_texture(surf, tex);
+					struct d3d11_async_slot *slot = &filter->d3d_slots[idx];
+					slot->has_pending_copy = true;
+					slot->width = out_w;
+					slot->height = out_h;
+					if (slot->event_query && filter->d3d_context) {
+						filter->d3d_context->lpVtbl->End(
+							filter->d3d_context,
+							(ID3D11Asynchronous *)slot->event_query);
+						slot->query_issued = true;
+					}
+					filter->write_idx =
+						(filter->write_idx + 1) % STAGING_RING_SIZE;
+					filter->queued_count++;
+				}
+			} else
+#endif
+			{
+				gs_stagesurf_t *surf = filter->stagesurfaces[0];
+				if (surf) {
+					gs_stage_texture(surf, tex);
+					gs_flush();
+					uint8_t *mapped_data = NULL;
+					uint32_t linesize = 0;
+					if (gs_stagesurface_map(surf,
+								&mapped_data,
+								&linesize)) {
+						publish_rgba_frame(filter,
+								   mapped_data,
+								   linesize,
+								   out_w, out_h);
+						gs_stagesurface_unmap(surf);
+					}
+				}
 			}
 		}
 	}
