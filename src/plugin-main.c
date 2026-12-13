@@ -4,9 +4,8 @@
  * Display Name: "Ultra-low Latency Color Enhancement"
  *
  * V11 optimizations over V10:
- *   - Triple-buffered staging surfaces + D3D11 event query + DO_NOT_WAIT map
- *     when running under Direct3D 11 to avoid GPU->CPU stalls
- *   - Safe fallback to standard staging when not on D3D11
+ *   - Triple-buffered staging ring (3 surfaces) to cycle staging copies
+ *   - Safe public libobs API calls only (no private D3D11 texture helper)
  *   - Preserves V10 WIC reuse, BGR buffer reuse, sequential JPEG order,
  *     all resolutions, and raw 1400-byte UDP MJPEG stream
  */
@@ -25,12 +24,10 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <wincodec.h>
-#include <d3d11.h>
 #include <objbase.h>
 #include <oleauto.h>
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "windowscodecs.lib")
-#pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 #else
@@ -176,16 +173,6 @@ static const char *COLOR_ENHANCE_EFFECT_SRC =
 	"    }\n"
 	"}\n";
 
-#ifdef _WIN32
-struct d3d11_async_slot {
-	ID3D11Query *event_query;
-	bool query_issued;
-	bool has_pending_copy;
-	uint32_t width;
-	uint32_t height;
-};
-#endif
-
 /* Raw MJPEG byte stream over UDP: no private packet header. */
 struct color_enhancement_filter_data {
 	obs_source_t *context;
@@ -250,15 +237,6 @@ struct color_enhancement_filter_data {
 	uint32_t stage_width;
 	uint32_t stage_height;
 	size_t write_idx;
-	size_t read_idx;
-	size_t queued_count;
-
-#ifdef _WIN32
-	bool d3d11_async_ready;
-	ID3D11Device *d3d_device;
-	ID3D11DeviceContext *d3d_context;
-	struct d3d11_async_slot d3d_slots[STAGING_RING_SIZE];
-#endif
 };
 
 struct jpeg_mem_ctx {
@@ -587,84 +565,6 @@ static void *network_sender_thread(void *arg)
 	return NULL;
 }
 
-#ifdef _WIN32
-static void release_d3d11_async(struct color_enhancement_filter_data *filter)
-{
-	for (size_t i = 0; i < STAGING_RING_SIZE; i++) {
-		if (filter->d3d_slots[i].event_query) {
-			filter->d3d_slots[i].event_query->lpVtbl->Release(
-				filter->d3d_slots[i].event_query);
-			filter->d3d_slots[i].event_query = NULL;
-		}
-		filter->d3d_slots[i].query_issued = false;
-		filter->d3d_slots[i].has_pending_copy = false;
-		filter->d3d_slots[i].width = 0;
-		filter->d3d_slots[i].height = 0;
-	}
-	if (filter->d3d_context) {
-		filter->d3d_context->lpVtbl->Release(filter->d3d_context);
-		filter->d3d_context = NULL;
-	}
-	if (filter->d3d_device) {
-		filter->d3d_device->lpVtbl->Release(filter->d3d_device);
-		filter->d3d_device = NULL;
-	}
-	filter->d3d11_async_ready = false;
-}
-
-static void init_d3d11_async(struct color_enhancement_filter_data *filter)
-{
-	release_d3d11_async(filter);
-
-	if (gs_get_device_type() != GS_DEVICE_DIRECT3D_11)
-		return;
-
-	void *raw_dev = gs_get_device_obj();
-	if (!raw_dev)
-		return;
-
-	ID3D11Device *dev = (ID3D11Device *)raw_dev;
-	dev->lpVtbl->AddRef(dev);
-
-	ID3D11DeviceContext *ctx = NULL;
-	dev->lpVtbl->GetImmediateContext(dev, &ctx);
-	if (!ctx) {
-		dev->lpVtbl->Release(dev);
-		return;
-	}
-
-	D3D11_QUERY_DESC qdesc = {0};
-	qdesc.Query = D3D11_QUERY_EVENT;
-
-	bool ok = true;
-	for (size_t i = 0; i < STAGING_RING_SIZE; i++) {
-		HRESULT hr = dev->lpVtbl->CreateQuery(
-			dev, &qdesc, &filter->d3d_slots[i].event_query);
-		if (FAILED(hr) || !filter->d3d_slots[i].event_query) {
-			ok = false;
-			break;
-		}
-	}
-
-	if (!ok) {
-		for (size_t i = 0; i < STAGING_RING_SIZE; i++) {
-			if (filter->d3d_slots[i].event_query) {
-				filter->d3d_slots[i].event_query->lpVtbl->Release(
-					filter->d3d_slots[i].event_query);
-				filter->d3d_slots[i].event_query = NULL;
-			}
-		}
-		ctx->lpVtbl->Release(ctx);
-		dev->lpVtbl->Release(dev);
-		return;
-	}
-
-	filter->d3d_device = dev;
-	filter->d3d_context = ctx;
-	filter->d3d11_async_ready = true;
-}
-#endif
-
 static void ensure_staging_ring(struct color_enhancement_filter_data *filter,
 				uint32_t w, uint32_t h)
 {
@@ -677,19 +577,11 @@ static void ensure_staging_ring(struct color_enhancement_filter_data *filter,
 			gs_stagesurface_destroy(filter->stagesurfaces[i]);
 			filter->stagesurfaces[i] = NULL;
 		}
-#ifdef _WIN32
-		filter->d3d_slots[i].query_issued = false;
-		filter->d3d_slots[i].has_pending_copy = false;
-		filter->d3d_slots[i].width = w;
-		filter->d3d_slots[i].height = h;
-#endif
 	}
 
 	filter->stage_width = w;
 	filter->stage_height = h;
 	filter->write_idx = 0;
-	filter->read_idx = 0;
-	filter->queued_count = 0;
 
 	for (size_t i = 0; i < STAGING_RING_SIZE; i++) {
 		filter->stagesurfaces[i] = gs_stagesurface_create(w, h, GS_RGBA);
@@ -926,9 +818,6 @@ static void *color_filter_create(obs_data_t *settings, obs_source_t *context)
 		bfree(err);
 	}
 	filter->texrender = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
-#ifdef _WIN32
-	init_d3d11_async(filter);
-#endif
 	obs_leave_graphics();
 
 	filter->thread_running = true;
@@ -969,9 +858,6 @@ static void color_filter_destroy(void *data)
 #endif
 
 	obs_enter_graphics();
-#ifdef _WIN32
-	release_d3d11_async(filter);
-#endif
 	if (filter->texrender)
 		gs_texrender_destroy(filter->texrender);
 	for (size_t i = 0; i < STAGING_RING_SIZE; i++) {
@@ -1150,73 +1036,6 @@ static void set_effect_params(struct color_enhancement_filter_data *filter,
 		filter->enable_thickening);
 }
 
-#ifdef _WIN32
-static void drain_ready_d3d11_frames(struct color_enhancement_filter_data *filter,
-				     uint32_t out_w, uint32_t out_h)
-{
-	if (!filter->d3d11_async_ready || !filter->d3d_context)
-		return;
-
-	/* Drain any finished slots, keeping the newest ready frame (latest-frame-wins). */
-	while (filter->queued_count > 0) {
-		size_t idx = filter->read_idx;
-		struct d3d11_async_slot *slot = &filter->d3d_slots[idx];
-		gs_stagesurf_t *surf = filter->stagesurfaces[idx];
-
-		if (!surf || !slot->has_pending_copy ||
-		    slot->width != out_w || slot->height != out_h) {
-			slot->has_pending_copy = false;
-			slot->query_issued = false;
-			filter->read_idx = (filter->read_idx + 1) % STAGING_RING_SIZE;
-			filter->queued_count--;
-			continue;
-		}
-
-		if (slot->event_query && slot->query_issued) {
-			BOOL done = FALSE;
-			HRESULT qhr = filter->d3d_context->lpVtbl->GetData(
-				filter->d3d_context,
-				(ID3D11Asynchronous *)slot->event_query,
-				&done, sizeof(BOOL),
-				D3D11_ASYNC_GETDATA_DONOTFLUSH);
-			if (qhr != S_OK || !done) {
-				/* GPU hasn't finished this slot yet: do not block. */
-				break;
-			}
-			slot->query_issued = false;
-		}
-
-		ID3D11Texture2D *d3d_tex =
-			(ID3D11Texture2D *)gs_stagesurface_get_obj(surf);
-		if (d3d_tex) {
-			D3D11_MAPPED_SUBRESOURCE mapped;
-			memset(&mapped, 0, sizeof(mapped));
-			HRESULT mhr = filter->d3d_context->lpVtbl->Map(
-				filter->d3d_context,
-				(ID3D11Resource *)d3d_tex, 0,
-				D3D11_MAP_READ,
-				D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-			if (mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
-				break;
-			}
-			if (SUCCEEDED(mhr) && mapped.pData) {
-				publish_rgba_frame(filter,
-						   (const uint8_t *)mapped.pData,
-						   mapped.RowPitch,
-						   out_w, out_h);
-				filter->d3d_context->lpVtbl->Unmap(
-					filter->d3d_context,
-					(ID3D11Resource *)d3d_tex, 0);
-			}
-		}
-
-		slot->has_pending_copy = false;
-		filter->read_idx = (filter->read_idx + 1) % STAGING_RING_SIZE;
-		filter->queued_count--;
-	}
-}
-#endif
-
 static void color_filter_video_render(void *data, gs_effect_t *effect)
 {
 	struct color_enhancement_filter_data *filter = data;
@@ -1253,12 +1072,6 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 
 	ensure_staging_ring(filter, out_w, out_h);
 
-#ifdef _WIN32
-	if (filter->d3d11_async_ready) {
-		drain_ready_d3d11_frames(filter, out_w, out_h);
-	}
-#endif
-
 	uint64_t now_ns = os_gettime_ns();
 	uint64_t min_interval_ns =
 		(filter->max_fps > 0) ? (1000000000ULL / (uint64_t)filter->max_fps)
@@ -1281,57 +1094,20 @@ static void color_filter_video_render(void *data, gs_effect_t *effect)
 		gs_texrender_end(filter->texrender);
 
 		gs_texture_t *tex = gs_texrender_get_texture(filter->texrender);
-		if (tex) {
-#ifdef _WIN32
-			if (filter->d3d11_async_ready) {
-				/* If all 3 staging slots are still busy, advance read_idx
-				   to overwrite the oldest unread slot (latest-frame-wins). */
-				if (filter->queued_count >= STAGING_RING_SIZE) {
-					filter->d3d_slots[filter->read_idx].has_pending_copy = false;
-					filter->d3d_slots[filter->read_idx].query_issued = false;
-					filter->read_idx =
-						(filter->read_idx + 1) % STAGING_RING_SIZE;
-					filter->queued_count--;
-				}
-
-				size_t idx = filter->write_idx;
-				gs_stagesurf_t *surf = filter->stagesurfaces[idx];
-				if (surf) {
-					gs_stage_texture(surf, tex);
-					struct d3d11_async_slot *slot = &filter->d3d_slots[idx];
-					slot->has_pending_copy = true;
-					slot->width = out_w;
-					slot->height = out_h;
-					if (slot->event_query && filter->d3d_context) {
-						filter->d3d_context->lpVtbl->End(
-							filter->d3d_context,
-							(ID3D11Asynchronous *)slot->event_query);
-						slot->query_issued = true;
-					}
-					filter->write_idx =
-						(filter->write_idx + 1) % STAGING_RING_SIZE;
-					filter->queued_count++;
-				}
-			} else
-#endif
-			{
-				gs_stagesurf_t *surf = filter->stagesurfaces[0];
-				if (surf) {
-					gs_stage_texture(surf, tex);
-					gs_flush();
-					uint8_t *mapped_data = NULL;
-					uint32_t linesize = 0;
-					if (gs_stagesurface_map(surf,
-								&mapped_data,
-								&linesize)) {
-						publish_rgba_frame(filter,
-								   mapped_data,
-								   linesize,
-								   out_w, out_h);
-						gs_stagesurface_unmap(surf);
-					}
-				}
+		size_t idx = filter->write_idx;
+		gs_stagesurf_t *surf = filter->stagesurfaces[idx];
+		if (tex && surf) {
+			gs_stage_texture(surf, tex);
+			gs_flush();
+			uint8_t *mapped_data = NULL;
+			uint32_t linesize = 0;
+			if (gs_stagesurface_map(surf, &mapped_data, &linesize)) {
+				publish_rgba_frame(filter, mapped_data,
+						   linesize, out_w, out_h);
+				gs_stagesurface_unmap(surf);
 			}
+			filter->write_idx =
+				(filter->write_idx + 1) % STAGING_RING_SIZE;
 		}
 	}
 
