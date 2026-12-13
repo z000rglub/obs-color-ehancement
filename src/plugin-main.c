@@ -9,7 +9,7 @@
  *   - Embedded OBS GPU shader (.effect) for crop/zoom, target color enhancement,
  *     shadow rejection, contrast crush, and outline thickening (dilation)
  *   - GPU-to-CPU staging (gs_texrender + gs_stagesurface) with FPS pacing
- *   - Ultra-low-latency raw MJPEG UDP sender (latest-frame-wins, MTU-safe byte-stream chunks)
+ *   - Low-latency raw MJPEG UDP sender (latest-frame-wins, reusable WIC resources)
  *
  * Optional: Define USE_STB_IMAGE_WRITE and place stb_image_write.h in the
  * include path to enable built-in JPEG encoding.
@@ -333,28 +333,26 @@ static bool send_udp_frame(struct color_enhancement_filter_data *filter,
 }
 
 #ifdef _WIN32
-static bool encode_jpeg_wic(const uint8_t *rgba, int width, int height,
-                            int quality, uint8_t **out_buf, size_t *out_size)
+static bool encode_jpeg_wic(IWICImagingFactory *factory,
+                            const uint8_t *rgba, int width, int height,
+                            int quality, uint8_t **bgr_buffer,
+                            size_t *bgr_capacity, uint8_t **out_buf,
+                            size_t *out_size)
 {
-    IWICImagingFactory *factory = NULL;
     IStream *stream = NULL;
     IWICBitmapEncoder *encoder = NULL;
     IWICBitmapFrameEncode *frame = NULL;
     IPropertyBag2 *props = NULL;
     bool ok = false;
 
-    if (!rgba || !out_buf || !out_size || width <= 0 || height <= 0)
+    if (!factory || !rgba || !bgr_buffer || !bgr_capacity ||
+        !out_buf || !out_size || width <= 0 || height <= 0)
         return false;
 
     *out_buf = NULL;
     *out_size = 0;
     if (quality < 1) quality = 1;
     if (quality > 100) quality = 100;
-
-    if (FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL,
-                                CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
-                                (void **)&factory)))
-        return false;
 
     if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stream)))
         goto cleanup;
@@ -403,9 +401,14 @@ static bool encode_jpeg_wic(const uint8_t *rgba, int width, int height,
     if (bgr_size > UINT_MAX)
         goto cleanup;
 
-    uint8_t *bgr = malloc(bgr_size);
-    if (!bgr)
-        goto cleanup;
+    if (bgr_size > *bgr_capacity) {
+        uint8_t *new_bgr = realloc(*bgr_buffer, bgr_size);
+        if (!new_bgr)
+            goto cleanup;
+        *bgr_buffer = new_bgr;
+        *bgr_capacity = bgr_size;
+    }
+    uint8_t *bgr = *bgr_buffer;
 
     for (int y = 0; y < height; y++) {
         const uint8_t *src = rgba + (size_t)y * (size_t)width * 4;
@@ -419,7 +422,6 @@ static bool encode_jpeg_wic(const uint8_t *rgba, int width, int height,
 
     HRESULT hr_write = frame->lpVtbl->WritePixels(
         frame, (UINT)height, stride, (UINT)bgr_size, (BYTE *)bgr);
-    free(bgr);
     if (FAILED(hr_write))
         goto cleanup;
     if (FAILED(frame->lpVtbl->Commit(frame)))
@@ -469,8 +471,6 @@ cleanup:
         encoder->lpVtbl->Release(encoder);
     if (stream)
         stream->lpVtbl->Release(stream);
-    if (factory)
-        factory->lpVtbl->Release(factory);
     return ok;
 }
 #endif
@@ -482,8 +482,18 @@ static void *network_sender_thread(void *arg)
 	size_t local_cap = 0;
 
 #ifdef _WIN32
+	uint8_t *bgr_buffer = NULL;
+	size_t bgr_capacity = 0;
+	IWICImagingFactory *wic_factory = NULL;
 	HRESULT com_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
 	bool com_initialized = SUCCEEDED(com_hr);
+	if (com_initialized) {
+		HRESULT factory_hr = CoCreateInstance(
+			&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
+			&IID_IWICImagingFactory, (void **)&wic_factory);
+		if (FAILED(factory_hr))
+			wic_factory = NULL;
+	}
 #endif
 
 	while (true) {
@@ -525,7 +535,8 @@ static void *network_sender_thread(void *arg)
 #ifdef _WIN32
 		uint8_t *jpeg_buf = NULL;
 		size_t jpeg_size = 0;
-		if (encode_jpeg_wic(local_buf, w, h, quality, &jpeg_buf,
+		if (encode_jpeg_wic(wic_factory, local_buf, w, h, quality,
+				    &bgr_buffer, &bgr_capacity, &jpeg_buf,
 				    &jpeg_size) && jpeg_size > 0) {
 			send_udp_frame(filter, jpeg_buf, jpeg_size);
 			free(jpeg_buf);
@@ -548,6 +559,9 @@ static void *network_sender_thread(void *arg)
 
 	free(local_buf);
 #ifdef _WIN32
+	free(bgr_buffer);
+	if (wic_factory)
+		wic_factory->lpVtbl->Release(wic_factory);
 	if (com_initialized)
 		CoUninitialize();
 #endif
@@ -623,6 +637,10 @@ static void color_filter_update(void *data, obs_data_t *settings)
 	filter->jpeg_quality = (int)obs_data_get_int(settings, "jpeg_quality");
 	pthread_mutex_unlock(&filter->frame_mutex);
 	filter->max_fps = (int)obs_data_get_int(settings, "max_fps");
+	if (filter->max_fps < 1)
+		filter->max_fps = 1;
+	else if (filter->max_fps > 360)
+		filter->max_fps = 360;
 
 	int fov = (int)obs_data_get_int(settings, "fov_crop");
 	filter->fov_crop = (fov > 1) ? fov : 1;
@@ -847,7 +865,7 @@ static obs_properties_t *color_filter_get_properties(void *data)
 	obs_properties_add_int_slider(net_group, "jpeg_quality", "JPEG Quality",
 				      1, 100, 1);
 	obs_properties_add_int_slider(net_group, "max_fps", "Max Network FPS",
-				      1, 240, 1);
+				      1, 360, 1);
 	obs_properties_add_group(props, "enable_network_output",
 				 "Network Output", OBS_GROUP_CHECKABLE,
 				 net_group);
